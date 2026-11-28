@@ -40,9 +40,16 @@ materialize_wrapper \
   "forge-knowledge-digest.sh" \
   "$ROOT_DIR/integrations/hermes/knowledge-digest.sh"
 
+# Read the existing jobs once. If the cron store cannot be listed, the current state is
+# unknown: fail closed rather than (re)create jobs that may already exist.
+if ! EXISTING_JOBS="$(hermes cron list)"; then
+  echo "hermes cron list failed; refusing to create knowledge cron jobs while their state is unknown" >&2
+  exit 1
+fi
+
 job_exists() {
   local name="$1"
-  hermes cron list 2>/dev/null | grep -F "$name" >/dev/null 2>&1
+  grep -F -- "$name" >/dev/null 2>&1 <<<"$EXISTING_JOBS"
 }
 
 ensure_script_job() {
