@@ -43,6 +43,15 @@ weekly_queries:
   - "LLM memory knowledge compiler wiki production benchmark"
   - "agent framework production failure postmortem release"
   - "Claude Code Codex Gemini CLI agent security advisory tool use"
+  - "agent harness engineering context engineering long-running coding agent reproducible evaluation"
+  - "bounded agent execution loops checkpoint resume recovery acceptance verification"
+  - "multi-agent scaling swarm orchestration topology parallel coding controlled benchmark"
+  - "agent graph engineering semantic evidence provenance dependency impact evaluation"
+  - "agent skills supply chain security prompt injection inter-agent trust advisory"
+  - "coding agent model runtime release app-server CLI sandbox capability isolation"
+  - "MCP A2A Agent Skills protocol official release compatibility authorization"
+  - "agent evaluation benchmark real-world task success cost human intervention failure analysis"
+  - "Hermes Orca OpenCode Codex Claude Code Gemini CLI official release notes"
 
 kill_criteria:
   - no concrete artifact
