@@ -15,7 +15,7 @@ def _app(tmp_path, monkeypatch):
 def test_trust_ingestion_is_derived_and_raw_trust_endpoint_is_removed(tmp_path, monkeypatch) -> None:
     app = _app(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        assert client.post("/v1/projects", json={"project_id": "P1", "name": "demo"}).status_code == 200
+        assert client.post("/v1/projects", json={"project_id": "P1", "name": "demo"}, headers=HEADERS).status_code == 200
 
         assert (
             client.post(
@@ -78,7 +78,7 @@ def test_parent_taint_is_loaded_from_persistence_and_cannot_be_laundered(
 ) -> None:
     app = _app(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        client.post("/v1/projects", json={"project_id": "P1", "name": "demo"})
+        client.post("/v1/projects", json={"project_id": "P1", "name": "demo"}, headers=HEADERS)
         poisoned = client.post(
             "/v1/governance/trust/ingest",
             headers=HEADERS,
@@ -121,7 +121,7 @@ def test_decision_classification_is_persisted_and_owner_action_uses_stored_polic
 ) -> None:
     app = _app(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        client.post("/v1/projects", json={"project_id": "P1", "name": "demo"})
+        client.post("/v1/projects", json={"project_id": "P1", "name": "demo"}, headers=HEADERS)
         created = client.post(
             "/v1/governance/decisions",
             headers=HEADERS,
@@ -177,7 +177,7 @@ def test_decision_classification_is_persisted_and_owner_action_uses_stored_polic
 def test_duplicate_decision_id_with_changed_content_is_rejected(tmp_path, monkeypatch) -> None:
     app = _app(tmp_path, monkeypatch)
     with TestClient(app) as client:
-        client.post("/v1/projects", json={"project_id": "P1", "name": "demo"})
+        client.post("/v1/projects", json={"project_id": "P1", "name": "demo"}, headers=HEADERS)
         payload = {
             "project_id": "P1",
             "decision": {
@@ -209,7 +209,7 @@ def test_denial_recurrence_is_durable_across_controller_restart(tmp_path, monkey
         "material": False,
     }
     with TestClient(app) as client:
-        client.post("/v1/projects", json={"project_id": "P1", "name": "demo"})
+        client.post("/v1/projects", json={"project_id": "P1", "name": "demo"}, headers=HEADERS)
         first = client.post("/v1/governance/denials", headers=HEADERS, json=payload)
         second = client.post("/v1/governance/denials", headers=HEADERS, json=payload)
         assert first.status_code == second.status_code == 200
