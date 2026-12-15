@@ -16,7 +16,7 @@ This directory binds current upstream Hermes Agent primitives to Forge without d
 
 ## Bootstrap
 
-Install Hermes Agent and install this Python package on the same trusted control host, then configure the Forge controller/LiteLLM services. Set a strong `FORGE_GATEWAY_KEY` in the Hermes gateway service environment and run:
+Install Hermes Agent and install this Python package on the same trusted control host, then configure the Forge controller/LiteLLM services. Set a strong `FORGE_GATEWAY_KEY` in the Hermes gateway service environment, give the `forge_assurance` MCP server a separate `FORGE_ASSURANCE_WRITE_KEY` (capsule/anchor writes only; never `FORGE_CONTROL_KEY`), and run:
 
 ```bash
 ./integrations/hermes/bootstrap.sh

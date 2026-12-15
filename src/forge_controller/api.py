@@ -129,11 +129,13 @@ def create_app(
 
     @app.post("/v1/projects", response_model=ProjectCreate)
     async def project_create(payload: ProjectCreate, request: Request) -> ProjectCreate:
+        _authorize_control(request)
         await repository(request).create_project(payload.project_id, payload.name)
         return payload
 
     @app.post("/v1/capsules", response_model=TaskCapsule)
     async def capsule_checkpoint(capsule: TaskCapsule, request: Request) -> TaskCapsule:
+        _authorize_assurance_write(request)
         try:
             await repository(request).save_capsule(capsule)
         except CapsuleRevisionConflict as exc:
@@ -168,6 +170,7 @@ def create_app(
 
     @app.post("/v1/anchors", response_model=RealityAnchor)
     async def anchor_record(anchor: RealityAnchor, request: Request) -> RealityAnchor:
+        _authorize_assurance_write(request)
         await repository(request).record_anchor(anchor)
         return anchor
 
@@ -175,6 +178,7 @@ def create_app(
     async def deployment_upsert(
         deployment: InferenceDeployment, request: Request
     ) -> InferenceDeployment:
+        _authorize_control(request)
         await repository(request).upsert_deployment(deployment)
         return deployment
 
@@ -202,6 +206,7 @@ def create_app(
         observation: QuotaObservation,
         request: Request,
     ) -> Availability:
+        _authorize_control(request)
         availability = classify_observation(observation)
         try:
             await observe(repository(request), deployment_id, observation)
@@ -220,15 +225,44 @@ def create_app(
     return app
 
 
-def _authorize_model_gateway(request: Request) -> None:
-    expected = os.environ.get("FORGE_GATEWAY_KEY")
-    if not expected:
-        return
+def _bearer(request: Request) -> str:
     authorization = request.headers.get("authorization", "")
     prefix = "Bearer "
-    supplied = authorization[len(prefix) :] if authorization.startswith(prefix) else ""
+    return authorization[len(prefix) :] if authorization.startswith(prefix) else ""
+
+
+def _authorize_model_gateway(request: Request) -> None:
+    # Fail closed: an unset gateway key must never open the inference gateway.
+    expected = os.environ.get("FORGE_GATEWAY_KEY")
+    if not expected:
+        raise HTTPException(status_code=503, detail="Forge gateway credential is not configured")
+    supplied = _bearer(request)
     if not supplied or not compare_digest(supplied, expected):
         raise HTTPException(status_code=401, detail="invalid Forge gateway credential")
+
+
+def _authorize_assurance_write(request: Request) -> None:
+    """Task Capsule / Reality Anchor writes.
+
+    Accepts the control credential, or the narrower assurance-writer credential that worker
+    lanes hold instead of the control key (which can also resolve owner decisions). Fails closed
+    when neither is configured; the gateway credential is never accepted here.
+    """
+    accepted = [
+        key
+        for key in (
+            os.environ.get("FORGE_CONTROL_KEY"),
+            os.environ.get("FORGE_ASSURANCE_WRITE_KEY"),
+        )
+        if key
+    ]
+    if not accepted:
+        raise HTTPException(status_code=503, detail="Forge control credential is not configured")
+    supplied = _bearer(request)
+    # Compare against every configured key so timing does not reveal which one matched.
+    matched = [compare_digest(supplied, key) for key in accepted]
+    if not supplied or not any(matched):
+        raise HTTPException(status_code=401, detail="invalid Forge assurance credential")
 
 
 app = create_app()
