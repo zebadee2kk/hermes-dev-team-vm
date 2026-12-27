@@ -29,7 +29,22 @@ services:
   litellm:
     image: docker.litellm.ai/berriai/litellm:main-latest
     command: ["--config", "/app/config.yaml", "--port", "4000"]
-    env_file: .env
+    # Only what LiteLLM reads. Never add a FORGE_* key here: this container handles provider traffic.
+    # A new provider needs its variable name added to this list.
+    environment:
+      LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
+      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?set LITELLM_SALT_KEY in .env}
+      LITELLM_DATABASE_URL: ${LITELLM_DATABASE_URL:?set LITELLM_DATABASE_URL in .env}
+      OPENROUTER_API_KEY:
+      GROQ_API_KEY:
+      GEMINI_API_KEY:
+      SAMBANOVA_API_KEY:
+      MISTRAL_API_KEY:
+      NVIDIA_NIM_API_KEY:
+      CLOUDFLARE_API_TOKEN:
+      CLOUDFLARE_ACCOUNT_ID:
+      HF_TOKEN:
+      OLLAMA_BASE_URL:
     volumes:
       - ./config/litellm.yaml:/app/config.yaml:ro
     ports:
@@ -43,7 +58,21 @@ services:
     build:
       context: .
       dockerfile: docker/controller.Dockerfile
-    env_file: .env
+    # Only what the controller reads. It never needs provider keys or the sandbox broker key.
+    environment:
+      DATABASE_URL: ${DATABASE_URL:?set DATABASE_URL in .env}
+      FORGE_AUTO_CREATE_SCHEMA:
+      FORGE_GATEWAY_KEY:
+      FORGE_CONTROL_KEY:
+      FORGE_ASSURANCE_SIGNING_KEY:
+      FORGE_ASSURANCE_ISSUE_KEY:
+      FORGE_ALLOW_SHARED_ASSURANCE_KEY:
+      FORGE_ASSURANCE_WRITE_KEY:
+      LITELLM_BASE_URL:
+      LITELLM_MASTER_KEY:
+      # Read by the LiteLLM config command. The JSON holds variable names, not keys.
+      LITELLM_RUNTIME_CONFIG_PATH:
+      FORGE_CREDENTIAL_ENV_JSON:
     ports:
       - "127.0.0.1:8080:8080"
     depends_on:

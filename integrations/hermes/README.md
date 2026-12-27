@@ -71,6 +71,19 @@ Each worker gets a credential for its own task when it starts (ADR-0011). Hermes
 - The worker runs as the same user as this program, so it could read the issuing key file. See ADR-0011 for what that means.
 - `HERMES_BIN` starting the worker directly was checked in the source of Hermes 0.21.5. Later upstream code starts workers through the assignee's gateway instead, so check this again before upgrading Hermes.
 
+### Order for updating a running system
+
+An updated controller refuses writes without a credential, and does not start while any `FORGE_*_KEY` still has its example value. Update in this order:
+
+1. Replace every `change-me` value in `.env`. Do not change `LITELLM_SALT_KEY` or the database password on a system that already holds data, unless you follow the LiteLLM and PostgreSQL steps for that: LiteLLM uses the salt to encrypt stored values.
+2. Update the automation that writes capsules and evidence, so that it sends a credential. The older controller accepts this.
+3. Stop giving out new tasks, and let running workers finish.
+4. Update the controller.
+5. Update the worker host and set up `forge-worker-start` as described above.
+6. Run one test task from start to finish, then give out tasks again.
+
+Do not do step 4 without step 5: workers would start, but could not record their work.
+
 ## Knowledge maintenance cron
 
 Hermes cron is used only as a scheduler. It does **not** become another project/workflow graph.
