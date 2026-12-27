@@ -250,7 +250,7 @@ def test_every_mutating_route_is_authenticated_or_explicitly_allowlisted(tmp_pat
         and not any(
             call in inspect.getsource(endpoint)
             for call in ("_authorize_control(", "_authorize_assurance_write(",
-                         "_authorize_model_gateway(")
+                         "_authorize_model_gateway(", "_authorize_token_issue(")
         )
     ]
     assert unguarded == []

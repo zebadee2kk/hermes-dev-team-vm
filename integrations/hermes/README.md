@@ -16,7 +16,7 @@ This directory binds current upstream Hermes Agent primitives to Forge without d
 
 ## Bootstrap
 
-Install Hermes Agent and install this Python package on the same trusted control host, then configure the Forge controller/LiteLLM services. Set a strong `FORGE_GATEWAY_KEY` in the Hermes gateway service environment, give the `forge_assurance` MCP server of each worker its own `FORGE_ASSURANCE_TOKEN` (capsule/anchor writes for one task only; never `FORGE_CONTROL_KEY` or the signing key; see ADR-0011), and run:
+Install Hermes Agent and install this Python package on the same trusted control host, then configure the Forge controller/LiteLLM services. Set a strong `FORGE_GATEWAY_KEY` in the Hermes gateway service environment, start workers through `forge-worker-start` (see "Worker credentials" below), and run:
 
 ```bash
 ./integrations/hermes/bootstrap.sh
@@ -52,7 +52,24 @@ Hermes model tool call
   -> loopback Forge assurance/governance API or local compiled-wiki reader
 ```
 
-The MCP process receives only `FORGE_INTERNAL_URL` and `FORGE_KNOWLEDGE_ROOT`, which are non-secret local references. It has no task-lifecycle mutation tool, provider-selection tool, acquisition tool, compile tool, candidate-promotion tool, or credential tool. Full network/process privilege separation is completed by the Sandbox Broker/capability gateway in M4.
+The MCP process receives `FORGE_INTERNAL_URL` and `FORGE_KNOWLEDGE_ROOT`, which are non-secret local references, and the worker's own `FORGE_ASSURANCE_TOKEN`. It has no task-lifecycle mutation tool, provider-selection tool, acquisition tool, compile tool, candidate-promotion tool, or credential tool. Full network/process privilege separation is completed by the Sandbox Broker/capability gateway in M4.
+
+## Worker credentials
+
+Each worker gets a credential for its own task when it starts (ADR-0011). Hermes starts Kanban workers with the program named in `HERMES_BIN`, so set these in the Hermes gateway service environment:
+
+| Setting | Value |
+|---|---|
+| `HERMES_BIN` | full path of `forge-worker-start` |
+| `FORGE_HERMES_BIN` | full path of the real `hermes` program, if it is not on `PATH` |
+| `FORGE_ASSURANCE_ISSUE_FILE` | file that holds the `FORGE_ASSURANCE_ISSUE_KEY` value (default `/etc/forge/assurance-issue.key`, mode 0600) |
+| `FORGE_PROJECT_ID` | project for tasks that have no capsule yet; the task's Hermes tenant is used if this is unset |
+| `FORGE_ASSURANCE_TTL_MINUTES` | life of a credential: 240 by default, 480 at most |
+
+- If no credential can be obtained, the worker does not start and the reason is in its Kanban log. Hermes counts that as a failed start.
+- A credential cannot be cancelled before it expires. A worker that runs for longer than its credential can no longer record; it needs a new start.
+- The worker runs as the same user as this program, so it could read the issuing key file. See ADR-0011 for what that means.
+- `HERMES_BIN` starting the worker directly was checked in the source of Hermes 0.21.5. Later upstream code starts workers through the assignee's gateway instead, so check this again before upgrading Hermes.
 
 ## Knowledge maintenance cron
 

@@ -7,6 +7,7 @@ from urllib.parse import quote
 import httpx
 from mcp.server import MCPServer
 
+from .assurance_token import describe_token
 from .contracts import RealityAnchor, TaskCapsule
 from .knowledge import KnowledgeError, KnowledgeStore
 from .knowledge_assurance import CompiledKnowledgeAssurance
@@ -51,6 +52,7 @@ class ForgeAssuranceClient:
             "GET",
             f"/v1/capsules/{quote(task_id, safe='')}",
             allow_not_found=True,
+            send_writer=True,
         )
         if response.status_code == 404:
             return None
@@ -109,6 +111,7 @@ class ForgeAssuranceClient:
         allow_not_found: bool = False,
         require_control: bool = False,
         require_writer: bool = False,
+        send_writer: bool = False,
     ) -> httpx.Response:
         owns_client = self.client is None
         client = self.client or httpx.AsyncClient(timeout=30)
@@ -117,14 +120,15 @@ class ForgeAssuranceClient:
             if not self.control_key:
                 raise RuntimeError("FORGE_CONTROL_KEY is required for governed trust ingestion")
             headers["Authorization"] = f"Bearer {self.control_key}"
-        elif require_writer:
+        elif require_writer or send_writer:
             # Workers use a task credential; they need not hold the control key.
             key = self.writer_key or self.control_key
-            if not key:
+            if not key and require_writer:
                 raise RuntimeError(
                     "FORGE_ASSURANCE_TOKEN (or FORGE_ASSURANCE_WRITE_KEY) is required for assurance writes"
                 )
-            headers["Authorization"] = f"Bearer {key}"
+            if key:
+                headers["Authorization"] = f"Bearer {key}"
         try:
             response = await client.request(
                 method,
@@ -141,12 +145,17 @@ class ForgeAssuranceClient:
                 await client.aclose()
 
 
+def _setting(name: str) -> str | None:
+    """Hermes passes an unset variable on as its literal ``${NAME}`` placeholder: treat as unset."""
+    value = os.environ.get(name)
+    return None if value == f"${{{name}}}" else value
+
+
 def _client() -> ForgeAssuranceClient:
     return ForgeAssuranceClient(
         os.environ.get("FORGE_INTERNAL_URL", "http://127.0.0.1:8080"),
         control_key=os.environ.get("FORGE_CONTROL_KEY"),
-        writer_key=os.environ.get("FORGE_ASSURANCE_TOKEN")
-        or os.environ.get("FORGE_ASSURANCE_WRITE_KEY"),
+        writer_key=_setting("FORGE_ASSURANCE_TOKEN") or _setting("FORGE_ASSURANCE_WRITE_KEY"),
     )
 
 
@@ -179,6 +188,15 @@ async def latest_capsule(task_id: str) -> dict[str, object] | None:
 async def record_reality_anchor(anchor: RealityAnchor) -> dict[str, object]:
     """Record independent executable evidence for a task claim."""
     return await _client().record_reality_anchor(anchor)
+
+
+@mcp.tool()
+async def assurance_scope() -> dict[str, object]:
+    """Which project, task and worker name this worker may record for, and until when."""
+    token = _setting("FORGE_ASSURANCE_TOKEN")
+    if not token:
+        return {"task_credential": False}
+    return {"task_credential": True, **describe_token(token).model_dump(mode="json")}
 
 
 @mcp.tool()

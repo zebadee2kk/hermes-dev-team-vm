@@ -49,7 +49,8 @@ class ProjectCreate(BaseModel):
 
 
 class AssuranceTokenRequest(BaseModel):
-    project_id: str = Field(min_length=1, max_length=128)
+    # Optional once the task has a capsule: the capsule already names the project.
+    project_id: str | None = Field(default=None, min_length=1, max_length=128)
     task_id: str = Field(min_length=1, max_length=128)
     subject_id: str = Field(min_length=1, max_length=128)
     ttl_minutes: int = Field(default=60, ge=1, le=MAX_TTL_MINUTES)
@@ -57,6 +58,7 @@ class AssuranceTokenRequest(BaseModel):
 
 class AssuranceTokenResponse(BaseModel):
     token: str
+    project_id: str
     expires_at: AwareDatetime
 
 
@@ -159,14 +161,34 @@ def create_app(
     async def assurance_token(
         payload: AssuranceTokenRequest, request: Request, response: Response
     ) -> AssuranceTokenResponse:
-        """Issue a credential for one worker on one task. Only the control plane may ask."""
-        _authorize_control(request)
+        """Issue a credential for one worker on one task.
+
+        Only the control plane or the trusted program that starts workers may ask.
+        """
+        _authorize_token_issue(request)
         key = os.environ.get("FORGE_ASSURANCE_SIGNING_KEY")
         if key is None or not usable_key(key):
             raise HTTPException(status_code=503, detail="Forge assurance signing is not configured")
-        token, scope = issue_token(key, **payload.model_dump(), now=datetime.now(UTC))
+        capsule = await repository(request).latest_capsule(payload.task_id)
+        project_id = payload.project_id or (capsule.project_id if capsule else None)
+        if project_id is None:
+            raise HTTPException(
+                status_code=422, detail="project_id is required until the task has a capsule"
+            )
+        if capsule is not None and capsule.project_id != project_id:
+            raise HTTPException(status_code=409, detail="the task belongs to another project")
+        token, scope = issue_token(
+            key,
+            project_id=project_id,
+            task_id=payload.task_id,
+            subject_id=payload.subject_id,
+            ttl_minutes=payload.ttl_minutes,
+            now=datetime.now(UTC),
+        )
         response.headers["Cache-Control"] = "no-store"
-        return AssuranceTokenResponse(token=token, expires_at=scope.expires_at)
+        return AssuranceTokenResponse(
+            token=token, project_id=project_id, expires_at=scope.expires_at
+        )
 
     @app.post("/v1/capsules", response_model=TaskCapsule)
     async def capsule_checkpoint(capsule: TaskCapsule, request: Request) -> TaskCapsule:
@@ -179,8 +201,11 @@ def create_app(
 
     @app.get("/v1/capsules/{task_id}", response_model=TaskCapsule)
     async def capsule_latest(task_id: str, request: Request) -> TaskCapsule:
+        """The latest capsule. A task credential reads any task in its own project, for handoffs."""
+        scope = _authorize_assurance(request)
         capsule = await repository(request).latest_capsule(task_id)
-        if capsule is None:
+        # Another project's capsule looks the same as a missing one.
+        if capsule is None or (scope is not None and scope.project_id != capsule.project_id):
             raise HTTPException(status_code=404, detail="Task Capsule not found")
         return capsule
 
@@ -283,15 +308,33 @@ def _authorize_model_gateway(request: Request) -> None:
         raise HTTPException(status_code=401, detail="invalid Forge gateway credential")
 
 
+def _authorize_token_issue(request: Request) -> None:
+    """Accept the control key, or the narrower key that can only issue task credentials."""
+    issue = os.environ.get("FORGE_ASSURANCE_ISSUE_KEY")
+    if issue and compare_digest(_bearer(request).encode(), issue.encode()):
+        return
+    _authorize_control(request)
+
+
 def _authorize_assurance_write(
     request: Request, project_id: str, task_id: str
 ) -> AssuranceScope | None:
-    """Authorise a Task Capsule or Reality Anchor write for one task.
+    """Authorise a Task Capsule or Reality Anchor write for one task."""
+    scope = _authorize_assurance(request)
+    if scope is not None and (scope.project_id, scope.task_id) != (project_id, task_id):
+        raise HTTPException(
+            status_code=403, detail="task credential does not cover this project and task"
+        )
+    return scope
+
+
+def _authorize_assurance(request: Request) -> AssuranceScope | None:
+    """Identify the caller of a capsule or anchor endpoint.
 
     Workers present a task credential, which is valid for one project, task and worker; its
-    scope is returned. The control credential may write for any task and returns None.
+    scope is returned. The control credential covers every task and returns None.
 
-    The shared FORGE_ASSURANCE_WRITE_KEY can also write for any task, so it is accepted only
+    The shared FORGE_ASSURANCE_WRITE_KEY also covers every task, so it is accepted only
     while FORGE_ALLOW_SHARED_ASSURANCE_KEY is "true". Fails closed when nothing is configured;
     the gateway credential is never accepted here.
     """
@@ -311,10 +354,6 @@ def _authorize_assurance_write(
             scope = verify_token(signing, supplied, now=datetime.now(UTC))
         except AssuranceTokenError as exc:
             raise HTTPException(status_code=401, detail=str(exc)) from exc
-        if (scope.project_id, scope.task_id) != (project_id, task_id):
-            raise HTTPException(
-                status_code=403, detail="task credential does not cover this project and task"
-            )
         return scope
 
     # Compare against every configured key so timing does not reveal which one matched.
