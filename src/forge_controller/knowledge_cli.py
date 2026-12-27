@@ -24,6 +24,7 @@ from .knowledge import (
 from .knowledge_assurance import CompiledKnowledgeAssurance, StructuredWikiPage
 from .persistence import make_engine, make_session_factory
 from .radar_rotation import RadarPolicyError, load_queries
+from .radar_triage import RadarTriageError, queue_tasks
 from .repository import AssuranceRepository
 
 
@@ -60,6 +61,11 @@ def build_parser() -> argparse.ArgumentParser:
 
     radar = commands.add_parser("radar-queries", help="print this week's technology radar queries")
     radar.add_argument("--policy", default="config/technology-radar-sources.yaml")
+
+    triage = commands.add_parser(
+        "radar-triage", help="queue Kanban triage tasks from the latest radar report"
+    )
+    triage.add_argument("--reports", required=True, help="Hermes cron output directory")
 
     promotion = commands.add_parser(
         "promotion-check", help="check structural candidate promotion eligibility"
@@ -188,6 +194,17 @@ def main(argv: list[str] | None = None) -> int:
         print("Selected radar queries for this week:")
         for number, query in enumerate(queries, start=1):
             print(f"{number}. {query}")
+        return 0
+
+    if args.command == "radar-triage":
+        try:
+            keys = queue_tasks(Path(args.reports), datetime.now(UTC))
+        except RadarTriageError as exc:
+            print(f"radar triage failed: {exc}", file=sys.stderr)
+            return 2
+        print(f"Radar triage: {len(keys)} qualifying item(s) queued or already on Kanban")
+        for key in keys:
+            print(key)
         return 0
 
     if args.command == "promotion-check":

@@ -5,6 +5,9 @@ import os
 import subprocess
 from pathlib import Path
 
+from forge_controller.knowledge import CandidateSignalInput
+from forge_controller.radar_triage import RADAR_JOB_NAME
+
 ROOT = Path(__file__).parents[1]
 
 
@@ -60,14 +63,16 @@ sys.exit(0)
 
     calls = [json.loads(line) for line in log_path.read_text().splitlines()]
     creates = [call for call in calls if call[:2] == ["cron", "create"]]
-    assert len(creates) == 3
+    assert len(creates) == 4
 
     lint = next(call for call in creates if "Forge knowledge lint" in call)
     digest = next(call for call in creates if "Forge knowledge digest" in call)
-    radar = next(call for call in creates if "Forge weekly technology radar" in call)
+    radar = next(call for call in creates if RADAR_JOB_NAME in call)
+    triage = next(call for call in creates if "Forge radar triage" in call)
     for call, script_name in (
         (lint, "forge-knowledge-lint.sh"),
         (digest, "forge-knowledge-digest.sh"),
+        (triage, "forge-radar-triage.sh"),
     ):
         assert "--no-agent" in call
         assert ["--script", script_name] == call[call.index("--script") : call.index("--script") + 2]
@@ -89,8 +94,13 @@ sys.exit(0)
     assert "run no searches" in prompt
     assert "Do not install" in prompt
     assert "promote" in prompt
-    assert "Trust Envelope" in prompt
-    assert "idempotency key" in prompt
+    assert "Do not create Kanban tasks" in prompt
+    assert "forge-radar-items" in prompt
+    assert "idempotency" not in prompt
+    for signal in CandidateSignalInput.model_fields:
+        assert signal in prompt
+    triage_wrapper = (hermes_home / "scripts/forge-radar-triage.sh").read_text()
+    assert f"HERMES_HOME={hermes_home}" in triage_wrapper
 
 
 def test_knowledge_maintenance_queues_findings_on_hermes_kanban() -> None:
@@ -163,7 +173,7 @@ def test_configure_knowledge_cron_rerun_does_not_duplicate_jobs(tmp_path) -> Non
     first, _ = _run_configure_with_stateful_fake(tmp_path, list_fails=False)
     second, jobs = _run_configure_with_stateful_fake(tmp_path, list_fails=False)
     assert (first, second) == (0, 0)
-    assert len(jobs) == 3 and len(set(jobs)) == 3
+    assert len(jobs) == 4 and len(set(jobs)) == 4
 
 
 def test_configure_knowledge_cron_fails_closed_when_cron_list_fails(tmp_path) -> None:
@@ -171,4 +181,4 @@ def test_configure_knowledge_cron_fails_closed_when_cron_list_fails(tmp_path) ->
     assert first == 0
     second, jobs = _run_configure_with_stateful_fake(tmp_path, list_fails=True)
     assert second != 0
-    assert len(jobs) == 3, "an unreadable cron store must never lead to re-creating jobs"
+    assert len(jobs) == 4, "an unreadable cron store must never lead to re-creating jobs"

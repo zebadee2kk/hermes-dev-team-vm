@@ -76,8 +76,12 @@ maintenance:
     no_agent: true
   technology_radar:
     default_schedule: "15 7 * * 0"
-    creates_triage_tasks_only: true
+    creates_tasks: false
     may_not_adopt_or_promote: true
+  radar_triage:
+    default_schedule: "15 9 * * 0"
+    no_agent: true
+    creates_triage_tasks_only: true
 
 mcp:
   preferred_spec: "2026-07-28"
