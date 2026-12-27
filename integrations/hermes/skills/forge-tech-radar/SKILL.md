@@ -41,7 +41,7 @@ When running from Hermes cron:
 2. use the source policy and high-signal scorer;
 3. `IGNORE` items are dropped;
 4. `WATCH` items may appear in the concise report but do not create implementation work;
-5. `TEST` items with a concrete primary artifact may create idempotent Hermes Kanban triage tasks assigned to `research`;
+5. list `WATCH` and `TEST` items in the `forge-radar-items` block that the prompt describes; do not create Kanban tasks, because the `Forge radar triage` job scores the items and creates them;
 6. do not install, clone-and-execute, adopt, compile into active knowledge, change policy, or promote anything from the scheduled scan;
 7. do not create or modify cron jobs from inside the cron run.
 

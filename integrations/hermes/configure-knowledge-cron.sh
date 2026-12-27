@@ -9,6 +9,8 @@ DELIVER="${FORGE_KNOWLEDGE_DELIVER:-local}"
 LINT_SCHEDULE="${FORGE_KNOWLEDGE_LINT_SCHEDULE:-17 6 * * *}"
 DIGEST_SCHEDULE="${FORGE_KNOWLEDGE_DIGEST_SCHEDULE:-0 8 * * *}"
 RADAR_SCHEDULE="${FORGE_TECH_RADAR_SCHEDULE:-15 7 * * 0}"
+# Must run after the radar has finished and within 24 hours of it.
+TRIAGE_SCHEDULE="${FORGE_RADAR_TRIAGE_SCHEDULE:-15 9 * * 0}"
 
 if ! command -v hermes >/dev/null 2>&1; then
   echo "hermes CLI is required" >&2
@@ -19,6 +21,7 @@ mkdir -p "$HERMES_SCRIPT_DIR"
 chmod +x "$ROOT_DIR/integrations/hermes/knowledge-maintenance.sh"
 chmod +x "$ROOT_DIR/integrations/hermes/knowledge-digest.sh"
 chmod +x "$ROOT_DIR/integrations/hermes/radar-queries.sh"
+chmod +x "$ROOT_DIR/integrations/hermes/radar-triage.sh"
 
 materialize_wrapper() {
   local wrapper_name="$1"
@@ -27,6 +30,7 @@ materialize_wrapper() {
   {
     echo '#!/usr/bin/env bash'
     echo 'set -euo pipefail'
+    printf 'export HERMES_HOME=%q\n' "$HERMES_HOME_DIR"
     printf 'export FORGE_REPO_ROOT=%q\n' "$ROOT_DIR"
     printf 'export FORGE_KNOWLEDGE_ROOT=%q\n' "$KNOWLEDGE_ROOT"
     printf 'exec bash %q\n' "$target_script"
@@ -43,6 +47,9 @@ materialize_wrapper \
 materialize_wrapper \
   "forge-radar-queries.sh" \
   "$ROOT_DIR/integrations/hermes/radar-queries.sh"
+materialize_wrapper \
+  "forge-radar-triage.sh" \
+  "$ROOT_DIR/integrations/hermes/radar-triage.sh"
 
 # Read the existing jobs once. If the cron store cannot be listed, the current state is
 # unknown: fail closed rather than (re)create jobs that may already exist.
@@ -101,7 +108,7 @@ ensure_script_job \
   "$DIGEST_SCHEDULE" \
   "forge-knowledge-digest.sh"
 
-RADAR_PROMPT="Run the Forge weekly technology radar. Read config/technology-radar-sources.yaml and use the forge-tech-radar rules. Run only the queries listed in the script output above; do not run other entries from weekly_queries. If the script output has no query list or reports an error, run no searches and report that query selection failed. Search only for developments since the previous weekly window. Social posts are discovery pointers only: locate a primary artifact before scoring. Ignore engagement metrics. Do not install, execute, adopt, compile into active knowledge, change policy, or promote anything. For each TEST-tier item with a concrete primary artifact, create or update a Hermes Kanban triage task assigned to research, attach forge-tech-radar and forge-knowledge-compiler skills, and use an idempotency key based on candidate slug plus ISO week. The task must require a Trust Envelope and trusted acquisition into immutable raw storage before any compile proposal. WATCH-tier items belong only in the concise radar output; IGNORE-tier items should not be queued. Keep the final report under 500 words."
+RADAR_PROMPT="Run the Forge weekly technology radar. Read config/technology-radar-sources.yaml and use the forge-tech-radar rules. Run only the queries listed in the script output above; do not run other entries from weekly_queries. If the script output has no query list or reports an error, run no searches and report that query selection failed. Search only for developments since the previous weekly window. Social posts are discovery pointers only: locate a primary artifact before scoring. Ignore engagement metrics. Do not install, execute, adopt, compile into active knowledge, change policy, or promote anything. Do not create Kanban tasks: a separate script does that from your report. End the report with exactly one fenced code block whose language is forge-radar-items. It holds a JSON list with at most 20 items, or an empty list. Each item has only these fields: name, artifact_url (the https address of the primary artifact), summary, and signals (an object of true or false values named primary_source, concrete_artifact, reproducible, production_evidence, measurable_results, postmortem_or_failure_analysis, independent_corroboration, security_advisory_or_research, rumor_only, marketing_only). Set a signal to true only if the primary artifact supports it. Leave IGNORE-tier items out. Keep the text before the block under 500 words."
 
 ensure_agent_job \
   "Forge weekly technology radar" \
@@ -109,4 +116,9 @@ ensure_agent_job \
   "$RADAR_PROMPT" \
   "forge-radar-queries.sh"
 
-echo "Knowledge cron setup complete. No-agent wrappers were installed under $HERMES_SCRIPT_DIR. Ensure the Hermes cron platform toolset permits only the web/research and Kanban capabilities needed by the weekly radar; script-only lint/digest jobs use no LLM tokens."
+ensure_script_job \
+  "Forge radar triage" \
+  "$TRIAGE_SCHEDULE" \
+  "forge-radar-triage.sh"
+
+echo "Knowledge cron setup complete. No-agent wrappers were installed under $HERMES_SCRIPT_DIR. Ensure the Hermes cron platform toolset permits only the web/research capabilities needed by the weekly radar; script-only lint/digest/triage jobs use no LLM tokens."
