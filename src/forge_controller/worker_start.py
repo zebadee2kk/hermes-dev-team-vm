@@ -56,6 +56,7 @@ def _request_credential(env: Mapping[str, str], client: httpx.Client | None) -> 
         "task_id": env["HERMES_KANBAN_TASK"],
         "subject_id": worker,
         "ttl_minutes": _ttl(env),
+        "lease": _lease(env),
     }
     # Only needed for a task that has no capsule yet; after that the controller knows it.
     project = env.get("FORGE_PROJECT_ID") or env.get("HERMES_TENANT")
@@ -79,6 +80,14 @@ def _request_credential(env: Mapping[str, str], client: httpx.Client | None) -> 
         return {"token": str(payload["token"]), "project_id": str(payload["project_id"])}
     except (ValueError, KeyError, TypeError) as exc:
         raise WorkerStartError("the Forge controller sent an unexpected answer") from exc
+
+
+def _lease(env: Mapping[str, str]) -> int:
+    """The Kanban run number. Hermes gives every claim of a task a new, higher one."""
+    value = env.get("HERMES_KANBAN_RUN_ID", "")
+    if not value.isascii() or not value.isdigit() or int(value) < 1:
+        raise WorkerStartError("HERMES_KANBAN_RUN_ID is not a run number")
+    return int(value)
 
 
 def _ttl(env: Mapping[str, str]) -> int:

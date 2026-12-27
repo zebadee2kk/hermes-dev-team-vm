@@ -52,6 +52,7 @@ def env(tmp_path) -> dict[str, str]:
     return {
         "PATH": "/usr/bin",
         "HERMES_KANBAN_TASK": "T1",
+        "HERMES_KANBAN_RUN_ID": "7",
         "HERMES_PROFILE": "engineering",
         "HERMES_TENANT": "P1",
         "FORGE_ASSURANCE_ISSUE_FILE": str(key_file),
@@ -123,6 +124,8 @@ def _never(request: httpx.Request) -> httpx.Response:
     ("change", "message"),
     [
         ({"HERMES_PROFILE": ""}, "HERMES_PROFILE"),
+        ({"HERMES_KANBAN_RUN_ID": ""}, "run number"),
+        ({"HERMES_KANBAN_RUN_ID": "0"}, "run number"),
         ({"FORGE_ASSURANCE_ISSUE_FILE": "/does/not/exist"}, "cannot read"),
         ({"FORGE_ASSURANCE_TTL_MINUTES": "soon"}, "whole number"),
         ({"FORGE_INTERNAL_URL": "http://controller.example:8080"}, "HTTPS"),

@@ -22,7 +22,7 @@ The controller signs each task credential with `FORGE_ASSURANCE_SIGNING_KEY`, wh
 
 `forge-worker-start` asks for the credential when a worker starts and passes it on as `FORGE_ASSURANCE_TOKEN`. It uses `FORGE_ASSURANCE_ISSUE_KEY`, which can issue task credentials and do nothing else, so it does not need the control key. A lane that is not started this way cannot write capsules or anchors. The shared `FORGE_ASSURANCE_WRITE_KEY` works only while `FORGE_ALLOW_SHARED_ASSURANCE_KEY=true`; it can write for any task, so evidence written that way is not independent.
 
-A credential cannot be withdrawn before it expires, and more than one can be valid for a task.
+A credential cannot be withdrawn on its own before it expires. Claiming a newer lease for the task ends every older credential for it (ADR-0012).
 
 `forge-worker-start` becomes the worker process, so the worker runs as the same operating-system user and could read the issuing key file. For workers started this way, the binding stops mistakes, not a worker that sets out to get round it. It becomes a firm boundary when the credential is requested outside the worker's user, container or virtual machine and only the credential is passed in.
 

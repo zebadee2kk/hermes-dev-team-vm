@@ -40,7 +40,7 @@ from .models import (
 from .persistence import create_schema, make_engine, make_session_factory
 from .placement import WaitingForCompute, observe, place
 from .quota import classify_observation
-from .repository import AssuranceRepository, CapsuleRevisionConflict
+from .repository import AssuranceRepository, CapsuleRevisionConflict, StaleLease
 
 
 class ProjectCreate(BaseModel):
@@ -54,6 +54,8 @@ class AssuranceTokenRequest(BaseModel):
     task_id: str = Field(min_length=1, max_length=128)
     subject_id: str = Field(min_length=1, max_length=128)
     ttl_minutes: int = Field(default=60, ge=1, le=MAX_TTL_MINUTES)
+    # The Kanban run number. Claiming a newer number ends every older credential for the task.
+    lease: int | None = Field(default=None, ge=1, le=2**31 - 1)
 
 
 class AssuranceTokenResponse(BaseModel):
@@ -177,12 +179,22 @@ def create_app(
             )
         if capsule is not None and capsule.project_id != project_id:
             raise HTTPException(status_code=409, detail="the task belongs to another project")
+        try:
+            await repository(request).claim_lease(
+                project_id=project_id,
+                task_id=payload.task_id,
+                subject_id=payload.subject_id,
+                lease=payload.lease,
+            )
+        except StaleLease as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         token, scope = issue_token(
             key,
             project_id=project_id,
             task_id=payload.task_id,
             subject_id=payload.subject_id,
             ttl_minutes=payload.ttl_minutes,
+            lease=payload.lease,
             now=datetime.now(UTC),
         )
         response.headers["Cache-Control"] = "no-store"
@@ -192,10 +204,10 @@ def create_app(
 
     @app.post("/v1/capsules", response_model=TaskCapsule)
     async def capsule_checkpoint(capsule: TaskCapsule, request: Request) -> TaskCapsule:
-        _authorize_assurance_write(request, capsule.project_id, capsule.task_id)
+        scope = _authorize_assurance_write(request, capsule.project_id, capsule.task_id)
         try:
-            await repository(request).save_capsule(capsule)
-        except CapsuleRevisionConflict as exc:
+            await repository(request).save_capsule(capsule, holder=scope)
+        except (CapsuleRevisionConflict, StaleLease) as exc:
             raise HTTPException(status_code=409, detail=str(exc)) from exc
         return capsule
 
@@ -238,7 +250,10 @@ def create_app(
                     status_code=403, detail="executor does not match the task credential"
                 )
             anchor = anchor.model_copy(update={"executor": scope.subject_id})
-        await repository(request).record_anchor(anchor)
+        try:
+            await repository(request).record_anchor(anchor, holder=scope)
+        except StaleLease as exc:
+            raise HTTPException(status_code=409, detail=str(exc)) from exc
         return anchor
 
     @app.put("/v1/deployments", response_model=InferenceDeployment)

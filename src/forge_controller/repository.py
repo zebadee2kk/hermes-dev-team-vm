@@ -14,6 +14,7 @@ from .assurance import (
     SemanticEdge,
     SemanticNode,
 )
+from .assurance_token import AssuranceScope
 from .contracts import InferenceDeployment, RealityAnchor, TaskCapsule, TrustEnvelope
 from .models import (
     Availability,
@@ -35,6 +36,7 @@ from .persistence import (
     SemanticEdgeRow,
     SemanticNodeRow,
     TaskCapsuleRow,
+    TaskLeaseRow,
     TrustEnvelopeRow,
     ensure_utc,
     utcnow,
@@ -43,6 +45,10 @@ from .persistence import (
 
 class CapsuleRevisionConflict(RuntimeError):
     pass
+
+
+class StaleLease(RuntimeError):
+    """The caller's lease number is not the newest one for the task."""
 
 
 class AssuranceRepository:
@@ -54,10 +60,66 @@ class AssuranceRepository:
             if await session.get(ProjectRow, project_id) is None:
                 session.add(ProjectRow(project_id=project_id, name=name))
 
-    async def save_capsule(self, capsule: TaskCapsule) -> None:
+    async def claim_lease(
+        self, *, project_id: str, task_id: str, subject_id: str, lease: int | None
+    ) -> None:
+        """Make ``lease`` the task's newest number, or refuse if a newer one is recorded.
+
+        The number comes from Hermes Kanban. This only remembers the highest one, so it is not a
+        second task list. The same worker may ask again with the same number.
+        """
+        try:
+            async with self.sessions.begin() as session:
+                row = await session.get(TaskLeaseRow, task_id, with_for_update=True)
+                if lease is None:
+                    if row is not None:
+                        raise StaleLease(f"task {task_id} uses leases, so a number is required")
+                    return
+                if row is None:
+                    row = TaskLeaseRow(
+                        task_id=task_id, project_id=project_id, subject_id=subject_id, lease=lease
+                    )
+                    session.add(row)
+                elif lease == row.lease and subject_id == row.subject_id:
+                    return
+                elif lease <= row.lease:
+                    raise StaleLease(f"lease {lease} for task {task_id} is not newer than {row.lease}")
+                else:
+                    row.lease, row.subject_id, row.updated_at = lease, subject_id, utcnow()
+                session.add(
+                    self._event(
+                        "lease.claimed",
+                        project_id=project_id,
+                        task_id=task_id,
+                        payload={"lease": lease, "subject_id": subject_id},
+                    )
+                )
+        except IntegrityError as exc:
+            raise StaleLease(f"another worker claimed task {task_id} at the same time") from exc
+
+    @staticmethod
+    async def _require_current_lease(session, holder: AssuranceScope | None) -> None:
+        """Refuse a superseded worker, in the same transaction as its write.
+
+        The row stays locked until the write commits, so a newer lease cannot start in between.
+        ``holder`` is None for the control plane, which is not a worker and holds no lease.
+        """
+        if holder is None:
+            return
+        row = await session.get(TaskLeaseRow, holder.task_id, with_for_update=True)
+        newest = row.lease if row is not None else None
+        if holder.lease != newest:
+            raise StaleLease(
+                f"lease {holder.lease} for task {holder.task_id} has been replaced by {newest}"
+            )
+
+    async def save_capsule(
+        self, capsule: TaskCapsule, *, holder: AssuranceScope | None = None
+    ) -> None:
         payload = capsule.model_dump(mode="json")
         try:
             async with self.sessions.begin() as session:
+                await self._require_current_lease(session, holder)
                 latest = await self._latest_row(session, capsule.task_id)
                 # Any already-recorded revision: an exact replay (e.g. a retry after a timeout,
                 # even of an older revision) is idempotent; anything else rewrites history.
@@ -104,7 +166,11 @@ class AssuranceRepository:
                         "capsule.checkpointed",
                         project_id=capsule.project_id,
                         task_id=capsule.task_id,
-                        payload={"capsule_id": capsule.capsule_id, "revision": capsule.revision},
+                        payload={
+                            "capsule_id": capsule.capsule_id,
+                            "revision": capsule.revision,
+                            "lease": holder.lease if holder else None,
+                        },
                     )
                 )
         except IntegrityError as exc:
@@ -202,8 +268,11 @@ class AssuranceRepository:
             rows = (await session.execute(stmt)).scalars().all()
             return [TaskCapsule.model_validate(row.payload) for row in rows]
 
-    async def record_anchor(self, anchor: RealityAnchor) -> None:
+    async def record_anchor(
+        self, anchor: RealityAnchor, *, holder: AssuranceScope | None = None
+    ) -> None:
         async with self.sessions.begin() as session:
+            await self._require_current_lease(session, holder)
             session.add(
                 RealityAnchorRow(
                     anchor_id=anchor.anchor_id,
@@ -221,7 +290,11 @@ class AssuranceRepository:
                     "anchor.recorded",
                     project_id=anchor.project_id,
                     task_id=anchor.task_id,
-                    payload={"anchor_id": anchor.anchor_id, "type": anchor.type},
+                    payload={
+                        "anchor_id": anchor.anchor_id,
+                        "type": anchor.type,
+                        "lease": holder.lease if holder else None,
+                    },
                 )
             )
 

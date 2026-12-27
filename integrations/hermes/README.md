@@ -67,7 +67,8 @@ Each worker gets a credential for its own task when it starts (ADR-0011). Hermes
 | `FORGE_ASSURANCE_TTL_MINUTES` | life of a credential: 240 by default, 480 at most |
 
 - If no credential can be obtained, the worker does not start and the reason is in its Kanban log. Hermes counts that as a failed start.
-- A credential cannot be cancelled before it expires. A worker that runs for longer than its credential can no longer record; it needs a new start.
+- Each credential carries the Kanban run number. When Hermes gives the task to a new worker, the older credential stops working (ADR-0012). There is no other way to cancel one before it expires.
+- A worker that runs for longer than its credential can no longer record; it needs a new start.
 - The worker runs as the same user as this program, so it could read the issuing key file. See ADR-0011 for what that means.
 - `HERMES_BIN` starting the worker directly was checked in the source of Hermes 0.21.5. Later upstream code starts workers through the assignee's gateway instead, so check this again before upgrading Hermes.
 

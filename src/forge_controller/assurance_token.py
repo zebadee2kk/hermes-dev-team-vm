@@ -29,6 +29,8 @@ class AssuranceScope(BaseModel):
     project_id: str = Field(min_length=1, max_length=128)
     task_id: str = Field(min_length=1, max_length=128)
     subject_id: str = Field(min_length=1, max_length=128)
+    # The number of the Kanban run this credential belongs to. A newer run replaces it.
+    lease: int | None = Field(default=None, ge=1)
     expires_at: AwareDatetime
 
 
@@ -41,7 +43,14 @@ def looks_like_token(value: str) -> bool:
 
 
 def issue_token(
-    key: str, *, project_id: str, task_id: str, subject_id: str, ttl_minutes: int, now: datetime
+    key: str,
+    *,
+    project_id: str,
+    task_id: str,
+    subject_id: str,
+    ttl_minutes: int,
+    now: datetime,
+    lease: int | None = None,
 ) -> tuple[str, AssuranceScope]:
     if not 1 <= ttl_minutes <= MAX_TTL_MINUTES:
         raise ValueError(f"ttl_minutes must be between 1 and {MAX_TTL_MINUTES}")
@@ -49,6 +58,7 @@ def issue_token(
         project_id=project_id,
         task_id=task_id,
         subject_id=subject_id,
+        lease=lease,
         expires_at=now + timedelta(minutes=ttl_minutes),
     )
     body = urlsafe_b64encode(scope.model_dump_json().encode()).decode()
