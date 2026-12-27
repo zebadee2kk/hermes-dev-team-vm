@@ -58,6 +58,8 @@ The MCP process receives only `FORGE_INTERNAL_URL` and `FORGE_KNOWLEDGE_ROOT`, w
 
 Hermes cron is used only as a scheduler. It does **not** become another project/workflow graph.
 
+The steps to turn the jobs on, test them and switch them off are in [KNOWLEDGE-JOBS.md](KNOWLEDGE-JOBS.md).
+
 The optional setup is:
 
 ```bash

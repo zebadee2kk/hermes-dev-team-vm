@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import subprocess
+import sys
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
@@ -144,7 +145,9 @@ def test_script_queues_through_the_hermes_cli(tmp_path, hermes_exit: int, expect
     fake.parent.mkdir()
     fake.write_text(f'#!/bin/sh\nprintf "%s\\n" "$@" >> "{tmp_path}/calls"\nexit {hermes_exit}\n')
     fake.chmod(0o755)
-    env = os.environ | {"PATH": f"{fake.parent}:{os.environ['PATH']}", "HERMES_HOME": str(tmp_path / "home")}
+    # forge-knowledge is installed next to the Python that runs the tests, on PATH or not.
+    path = os.pathsep.join([str(fake.parent), str(Path(sys.executable).parent), os.environ["PATH"]])
+    env = os.environ | {"PATH": path, "HERMES_HOME": str(tmp_path / "home")}
     result = subprocess.run(
         ["bash", str(ROOT / "integrations/hermes/radar-triage.sh")],
         env=env, capture_output=True, text=True, check=False,
