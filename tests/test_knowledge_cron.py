@@ -100,3 +100,68 @@ def test_bootstrap_keeps_knowledge_cron_explicitly_opt_in() -> None:
     assert 'FORGE_ENABLE_KNOWLEDGE_CRON:-false' in script
     assert "configure-knowledge-cron.sh" in script
     assert "Knowledge cron remains disabled" in script
+
+
+def _run_configure_with_stateful_fake(tmp_path, *, list_fails: bool) -> tuple[int, list[str]]:
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir(exist_ok=True)
+    state = tmp_path / "jobs.json"
+    fake_hermes = bin_dir / "hermes"
+    fake_hermes.write_text(
+        """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+state = os.environ["HERMES_FAKE_STATE"]
+jobs = json.load(open(state)) if os.path.exists(state) else []
+if args[:2] == ["cron", "list"]:
+    if os.environ.get("HERMES_FAKE_LIST_FAILS") == "1":
+        print("error: cron store unavailable", file=sys.stderr)
+        sys.exit(1)
+    print("\\n".join(jobs) or "no jobs")
+    sys.exit(0)
+if args[:2] == ["cron", "create"]:
+    jobs.append(args[args.index("--name") + 1])
+    json.dump(jobs, open(state, "w"))
+sys.exit(0)
+"""
+    )
+    fake_hermes.chmod(0o755)
+    env = os.environ.copy()
+    env.update(
+        {
+            "PATH": f"{bin_dir}:{env['PATH']}",
+            "HERMES_FAKE_STATE": str(state),
+            "HERMES_FAKE_LIST_FAILS": "1" if list_fails else "0",
+            "HERMES_HOME": str(tmp_path / "hermes-home"),
+            "FORGE_REPO_ROOT": str(ROOT),
+            "FORGE_KNOWLEDGE_ROOT": str(ROOT / "knowledge"),
+        }
+    )
+    result = subprocess.run(
+        ["bash", str(ROOT / "integrations/hermes/configure-knowledge-cron.sh")],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    jobs = json.loads(state.read_text()) if state.exists() else []
+    return result.returncode, jobs
+
+
+def test_configure_knowledge_cron_rerun_does_not_duplicate_jobs(tmp_path) -> None:
+    first, _ = _run_configure_with_stateful_fake(tmp_path, list_fails=False)
+    second, jobs = _run_configure_with_stateful_fake(tmp_path, list_fails=False)
+    assert (first, second) == (0, 0)
+    assert len(jobs) == 3 and len(set(jobs)) == 3
+
+
+def test_configure_knowledge_cron_fails_closed_when_cron_list_fails(tmp_path) -> None:
+    first, _ = _run_configure_with_stateful_fake(tmp_path, list_fails=False)
+    assert first == 0
+    second, jobs = _run_configure_with_stateful_fake(tmp_path, list_fails=True)
+    assert second != 0
+    assert len(jobs) == 3, "an unreadable cron store must never lead to re-creating jobs"

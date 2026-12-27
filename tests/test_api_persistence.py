@@ -1,10 +1,20 @@
 from datetime import UTC, datetime
 
+import pytest
 from fastapi.testclient import TestClient
 
 from forge_controller.api import create_app
 from forge_controller.contracts import InferenceDeployment, TaskCapsule
 from forge_controller.models import Capability, CostClass, Sensitivity
+
+CONTROL_KEY = "control-key-for-test"
+AUTH = {"Authorization": f"Bearer {CONTROL_KEY}"}
+
+
+@pytest.fixture(autouse=True)
+def _control_key(monkeypatch) -> None:
+    monkeypatch.setenv("FORGE_CONTROL_KEY", CONTROL_KEY)
+    monkeypatch.delenv("FORGE_ASSURANCE_WRITE_KEY", raising=False)
 
 
 def test_durable_api_and_capsule_revision_guard(tmp_path) -> None:
@@ -32,16 +42,16 @@ def test_durable_api_and_capsule_revision_guard(tmp_path) -> None:
     )
 
     with TestClient(app) as client:
-        assert client.post("/v1/projects", json={"project_id": "P1", "name": "demo"}).status_code == 200
-        assert client.post("/v1/capsules", json=capsule.model_dump(mode="json")).status_code == 200
+        assert client.post("/v1/projects", json={"project_id": "P1", "name": "demo"}, headers=AUTH).status_code == 200
+        assert client.post("/v1/capsules", json=capsule.model_dump(mode="json"), headers=AUTH).status_code == 200
         # Exact retry is idempotent.
-        assert client.post("/v1/capsules", json=capsule.model_dump(mode="json")).status_code == 200
+        assert client.post("/v1/capsules", json=capsule.model_dump(mode="json"), headers=AUTH).status_code == 200
 
         conflicting = capsule.model_copy(update={"capsule_id": "C2", "objective": "different"})
-        response = client.post("/v1/capsules", json=conflicting.model_dump(mode="json"))
+        response = client.post("/v1/capsules", json=conflicting.model_dump(mode="json"), headers=AUTH)
         assert response.status_code == 409
 
-        assert client.put("/v1/deployments", json=deployment.model_dump(mode="json")).status_code == 200
+        assert client.put("/v1/deployments", json=deployment.model_dump(mode="json"), headers=AUTH).status_code == 200
         route = client.post("/v1/route", json={"capability": "coding", "sensitivity": "PUBLIC"})
         assert route.status_code == 200
         assert route.json()["id"] == deployment.deployment_id
@@ -59,7 +69,9 @@ def test_durable_api_and_capsule_revision_guard(tmp_path) -> None:
         }
         assert (
             client.post(
-                f"/v1/deployments/{deployment.deployment_id}/observations", json=observation
+                f"/v1/deployments/{deployment.deployment_id}/observations",
+                json=observation,
+                headers=AUTH,
             ).status_code
             == 200
         )
@@ -92,14 +104,14 @@ def test_capsule_keeps_identity_across_monotonic_revisions(tmp_path) -> None:
     rewritten = second.model_copy(update={"objective": "something else"})
 
     with TestClient(app) as client:
-        assert client.post("/v1/capsules", json=first.model_dump(mode="json")).status_code == 200
+        assert client.post("/v1/capsules", json=first.model_dump(mode="json"), headers=AUTH).status_code == 200
         # Same capsule_id, next revision: the normal checkpoint path must succeed.
-        assert client.post("/v1/capsules", json=second.model_dump(mode="json")).status_code == 200
+        assert client.post("/v1/capsules", json=second.model_dump(mode="json"), headers=AUTH).status_code == 200
         # Exact replay of the latest revision stays idempotent.
-        assert client.post("/v1/capsules", json=second.model_dump(mode="json")).status_code == 200
+        assert client.post("/v1/capsules", json=second.model_dump(mode="json"), headers=AUTH).status_code == 200
         # Rewriting an existing revision or skipping a revision is still refused.
-        assert client.post("/v1/capsules", json=rewritten.model_dump(mode="json")).status_code == 409
-        assert client.post("/v1/capsules", json=skipped.model_dump(mode="json")).status_code == 409
+        assert client.post("/v1/capsules", json=rewritten.model_dump(mode="json"), headers=AUTH).status_code == 409
+        assert client.post("/v1/capsules", json=skipped.model_dump(mode="json"), headers=AUTH).status_code == 409
 
         latest = client.get("/v1/capsules/T1")
         assert latest.status_code == 200
@@ -123,14 +135,14 @@ def test_capsule_identity_cannot_change_and_historical_replay_is_idempotent(tmp_
     rewritten_history = first.model_copy(update={"objective": "changed later"})
 
     with TestClient(app) as client:
-        assert client.post("/v1/capsules", json=first.model_dump(mode="json")).status_code == 200
+        assert client.post("/v1/capsules", json=first.model_dump(mode="json"), headers=AUTH).status_code == 200
         # A later revision must keep the task's capsule identity.
-        assert client.post("/v1/capsules", json=renamed.model_dump(mode="json")).status_code == 409
-        assert client.post("/v1/capsules", json=second.model_dump(mode="json")).status_code == 200
+        assert client.post("/v1/capsules", json=renamed.model_dump(mode="json"), headers=AUTH).status_code == 409
+        assert client.post("/v1/capsules", json=second.model_dump(mode="json"), headers=AUTH).status_code == 200
         # An exact replay of an older revision (retry after timeout) is idempotent...
-        assert client.post("/v1/capsules", json=first.model_dump(mode="json")).status_code == 200
+        assert client.post("/v1/capsules", json=first.model_dump(mode="json"), headers=AUTH).status_code == 200
         # ...but rewriting history is not.
-        response = client.post("/v1/capsules", json=rewritten_history.model_dump(mode="json"))
+        response = client.post("/v1/capsules", json=rewritten_history.model_dump(mode="json"), headers=AUTH)
         assert response.status_code == 409
         latest = client.get("/v1/capsules/T1").json()
         assert (latest["capsule_id"], latest["revision"]) == ("C1", 2)
@@ -210,10 +222,10 @@ def test_task_evidence_is_readable(tmp_path, monkeypatch) -> None:
     other = anchors[0].model_copy(update={"anchor_id": "OTHER", "task_id": "T2"})
 
     with TestClient(app) as client:
-        client.post("/v1/capsules", json=first.model_dump(mode="json"))
-        client.post("/v1/capsules", json=first.model_copy(update={"revision": 2}).model_dump(mode="json"))
+        client.post("/v1/capsules", json=first.model_dump(mode="json"), headers=AUTH)
+        client.post("/v1/capsules", json=first.model_copy(update={"revision": 2}).model_dump(mode="json"), headers=AUTH)
         for anchor in [anchors[2], anchors[0], anchors[1], other]:
-            assert client.post("/v1/anchors", json=anchor.model_dump(mode="json")).status_code == 200
+            assert client.post("/v1/anchors", json=anchor.model_dump(mode="json"), headers=AUTH).status_code == 200
 
         # Evidence payloads can hold reports and paths: the control credential is required.
         for headers in ({}, {"Authorization": "Bearer wrong"}):

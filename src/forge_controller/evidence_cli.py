@@ -3,6 +3,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import os
 import sys
 from dataclasses import dataclass
 from datetime import datetime
@@ -181,9 +182,20 @@ def submit_anchor(
         raise EvidenceError(
             "refusing remote evidence submission; use --allow-remote-controller explicitly"
         )
+    # Credentials come from the environment only, never argv (visible in process listings).
+    key = os.environ.get("FORGE_ASSURANCE_WRITE_KEY") or os.environ.get("FORGE_CONTROL_KEY")
+    if not key:
+        raise EvidenceError(
+            "evidence submission needs FORGE_ASSURANCE_WRITE_KEY (or FORGE_CONTROL_KEY) set"
+        )
     endpoint = base_url.rstrip("/") + "/v1/anchors"
     try:
-        response = httpx.post(endpoint, json=anchor.model_dump(mode="json"), timeout=10.0)
+        response = httpx.post(
+            endpoint,
+            json=anchor.model_dump(mode="json"),
+            headers={"Authorization": f"Bearer {key}"},
+            timeout=10.0,
+        )
         response.raise_for_status()
         payload = response.json()
     except (httpx.HTTPError, ValueError) as exc:

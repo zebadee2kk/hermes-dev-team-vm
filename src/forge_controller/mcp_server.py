@@ -29,10 +29,12 @@ class ForgeAssuranceClient:
         base_url: str,
         *,
         control_key: str | None = None,
+        writer_key: str | None = None,
         client: httpx.AsyncClient | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.control_key = control_key
+        self.writer_key = writer_key
         self.client = client
 
     async def checkpoint_capsule(self, capsule: TaskCapsule) -> dict[str, object]:
@@ -40,6 +42,7 @@ class ForgeAssuranceClient:
             "POST",
             "/v1/capsules",
             json=capsule.model_dump(mode="json"),
+            require_writer=True,
         )
         return _mapping(response.json())
 
@@ -58,6 +61,7 @@ class ForgeAssuranceClient:
             "POST",
             "/v1/anchors",
             json=anchor.model_dump(mode="json"),
+            require_writer=True,
         )
         return _mapping(response.json())
 
@@ -104,6 +108,7 @@ class ForgeAssuranceClient:
         json: dict[str, object] | None = None,
         allow_not_found: bool = False,
         require_control: bool = False,
+        require_writer: bool = False,
     ) -> httpx.Response:
         owns_client = self.client is None
         client = self.client or httpx.AsyncClient(timeout=30)
@@ -112,6 +117,14 @@ class ForgeAssuranceClient:
             if not self.control_key:
                 raise RuntimeError("FORGE_CONTROL_KEY is required for governed trust ingestion")
             headers["Authorization"] = f"Bearer {self.control_key}"
+        elif require_writer:
+            # Prefer the narrow assurance-writer credential; workers need not hold the control key.
+            key = self.writer_key or self.control_key
+            if not key:
+                raise RuntimeError(
+                    "FORGE_ASSURANCE_WRITE_KEY (or FORGE_CONTROL_KEY) is required for assurance writes"
+                )
+            headers["Authorization"] = f"Bearer {key}"
         try:
             response = await client.request(
                 method,
@@ -132,6 +145,7 @@ def _client() -> ForgeAssuranceClient:
     return ForgeAssuranceClient(
         os.environ.get("FORGE_INTERNAL_URL", "http://127.0.0.1:8080"),
         control_key=os.environ.get("FORGE_CONTROL_KEY"),
+        writer_key=os.environ.get("FORGE_ASSURANCE_WRITE_KEY"),
     )
 
 
