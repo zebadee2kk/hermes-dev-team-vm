@@ -2,13 +2,24 @@ from __future__ import annotations
 
 import json
 import os
+import shutil
 import subprocess
 from pathlib import Path
+
+import pytest
 
 from forge_controller.knowledge import CandidateSignalInput
 from forge_controller.radar_triage import RADAR_JOB_NAME
 
 ROOT = Path(__file__).parents[1]
+JOB_SKILLS = ("forge-tech-radar", "forge-knowledge-compiler")
+
+
+def _install_skills(hermes_home: Path) -> None:
+    for skill in JOB_SKILLS:
+        target = hermes_home / "skills" / skill
+        target.mkdir(parents=True, exist_ok=True)
+        shutil.copy(ROOT / "integrations/hermes/skills" / skill / "SKILL.md", target)
 
 
 def test_configure_knowledge_cron_uses_hermes_script_sandbox_and_safe_radar(tmp_path) -> None:
@@ -16,6 +27,7 @@ def test_configure_knowledge_cron_uses_hermes_script_sandbox_and_safe_radar(tmp_
     hermes_home = tmp_path / "hermes-home"
     log_path = tmp_path / "hermes-calls.jsonl"
     bin_dir.mkdir()
+    _install_skills(hermes_home)
 
     fake_hermes = bin_dir / "hermes"
     fake_hermes.write_text(
@@ -82,7 +94,7 @@ sys.exit(0)
     assert ["--skill", "forge-tech-radar"] == radar[
         radar.index("--skill") : radar.index("--skill") + 2
     ]
-    assert "forge-knowledge-compiler" in radar
+    assert [radar[i + 1] for i, arg in enumerate(radar) if arg == "--skill"] == list(JOB_SKILLS)
     assert ["--script", "forge-radar-queries.sh"] == radar[
         radar.index("--script") : radar.index("--script") + 2
     ]
@@ -119,6 +131,47 @@ def test_bootstrap_keeps_knowledge_cron_explicitly_opt_in() -> None:
     assert "Knowledge cron remains disabled" in script
 
 
+def _configure(env: dict[str, str]) -> subprocess.CompletedProcess[str]:
+    return subprocess.run(
+        ["bash", str(ROOT / "integrations/hermes/configure-knowledge-cron.sh")],
+        cwd=ROOT,
+        env=env,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+@pytest.mark.parametrize("skill", JOB_SKILLS)
+@pytest.mark.parametrize("problem", ["missing", "outdated"])
+def test_installer_stops_before_any_change_without_a_usable_skill(tmp_path, skill, problem) -> None:
+    hermes_home = tmp_path / "hermes-home"
+    _install_skills(hermes_home)
+    installed = hermes_home / "skills" / skill / "SKILL.md"
+    if problem == "missing":
+        installed.unlink()
+    else:
+        installed.write_text("an older version")
+    fake_hermes = tmp_path / "bin/hermes"
+    fake_hermes.parent.mkdir()
+    fake_hermes.write_text(f'#!/bin/sh\ntouch "{tmp_path}/hermes-was-called"\n')
+    fake_hermes.chmod(0o755)
+
+    result = _configure(
+        os.environ
+        | {
+            "PATH": f"{fake_hermes.parent}:{os.environ['PATH']}",
+            "HERMES_HOME": str(hermes_home),
+            "FORGE_REPO_ROOT": str(ROOT),
+        }
+    )
+    assert result.returncode == 1
+    assert f"different from this checkout: {skill}\n" in result.stderr
+    assert "bootstrap.sh" in result.stderr
+    assert not (tmp_path / "hermes-was-called").exists()
+    assert not (hermes_home / "scripts").exists()
+
+
 def _run_configure_with_stateful_fake(tmp_path, *, list_fails: bool) -> tuple[int, list[str]]:
     bin_dir = tmp_path / "bin"
     bin_dir.mkdir(exist_ok=True)
@@ -146,6 +199,7 @@ sys.exit(0)
 """
     )
     fake_hermes.chmod(0o755)
+    _install_skills(tmp_path / "hermes-home")
     env = os.environ.copy()
     env.update(
         {
@@ -157,14 +211,7 @@ sys.exit(0)
             "FORGE_KNOWLEDGE_ROOT": str(ROOT / "knowledge"),
         }
     )
-    result = subprocess.run(
-        ["bash", str(ROOT / "integrations/hermes/configure-knowledge-cron.sh")],
-        cwd=ROOT,
-        env=env,
-        capture_output=True,
-        text=True,
-        check=False,
-    )
+    result = _configure(env)
     jobs = json.loads(state.read_text()) if state.exists() else []
     return result.returncode, jobs
 

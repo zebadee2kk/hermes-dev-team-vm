@@ -105,6 +105,19 @@ for lane, config in manifest["lanes"].items():
 PY
 )
 
+# The scheduled knowledge jobs belong to the active/base profile, not to a lane, so that profile
+# needs the skills they name. Copying them enables nothing.
+base_config="$(hermes config path)" || base_config=""
+if [[ -z "$base_config" ]]; then
+  echo "hermes config path returned nothing; cannot install the knowledge skills in the base profile" >&2
+  exit 1
+fi
+for skill_name in forge-tech-radar forge-knowledge-compiler; do
+  skill_dir="$(dirname "$base_config")/skills/$skill_name"
+  mkdir -p "$skill_dir"
+  cp "$ROOT_DIR/integrations/hermes/skills/$skill_name/SKILL.md" "$skill_dir/SKILL.md"
+done
+
 # Configure the active/base profile's Kanban dispatcher. Worker profiles are selected by
 # task assignee; Forge never creates a parallel worker queue.
 hermes config set kanban.dispatch_in_gateway "$KANBAN_DISPATCH" >/dev/null

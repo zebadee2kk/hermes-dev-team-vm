@@ -9,6 +9,7 @@ from pathlib import Path
 import yaml
 
 ROOT = Path(__file__).parents[1]
+KNOWLEDGE_JOB_SKILLS = {"forge-tech-radar", "forge-knowledge-compiler"}
 
 
 def test_bootstrap_materializes_all_manifest_lanes_without_direct_provider_secrets(tmp_path) -> None:
@@ -41,8 +42,8 @@ else:
 if command[:2] == [\"profile\", \"show\"]:
     sys.exit(1)
 
-if profile and command == [\"config\", \"path\"]:
-    path = Path(os.environ[\"HERMES_FAKE_PROFILE_ROOT\"]) / profile / \"config.yaml\"
+if command == [\"config\", \"path\"]:
+    path = Path(os.environ[\"HERMES_FAKE_PROFILE_ROOT\"]) / (profile or \"base\") / \"config.yaml\"
     path.parent.mkdir(parents=True, exist_ok=True)
     path.touch(exist_ok=True)
     print(path)
@@ -129,6 +130,13 @@ sys.exit(0)
         assert expected_skills.issubset({path.name for path in lane_root.iterdir()})
         for skill in expected_skills:
             assert (lane_root / skill / "SKILL.md").exists()
+
+    base_skills = profile_root / "base" / "skills"
+    assert {path.name for path in base_skills.iterdir()} == KNOWLEDGE_JOB_SKILLS
+    for skill in KNOWLEDGE_JOB_SKILLS:
+        source = ROOT / "integrations/hermes/skills" / skill / "SKILL.md"
+        assert (base_skills / skill / "SKILL.md").read_bytes() == source.read_bytes()
+    assert not any(call[:1] == ["cron"] for call in calls)
 
     kanban = manifest["hermes"]["kanban"]
     assert [
