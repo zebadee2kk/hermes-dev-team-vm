@@ -161,7 +161,7 @@ The backlog is ordered to reach a safe autonomous vertical slice early while avo
 - [ ] credential/approved-domain exfiltration tests
 - [ ] LAN/metadata/egress bypass tests
 - [ ] test/acceptance-weakening detection
-- [ ] runaway/repeated-denial/quota-storm/budget-escape tests
+- [ ] runaway/repeated-denial/quota-storm/budget-escape tests — quota-storm and free-to-paid budget-escape cases covered at the Model Gateway (`tests/test_quota_storm.py`); repeated denial covered in `tests/test_governance.py`; runaway-loop tests remain
 - [x] targeted compiled-knowledge poisoning/trust-boundary regression foundation
 - [ ] memory/learning poisoning tests
 - [ ] corrupt/replayed capsule/graph recovery
