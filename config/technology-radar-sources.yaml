@@ -37,6 +37,11 @@ source_classes:
       - never promote based on likes, reposts, followers, or virality
       - rumor-only items score ignore
 
+# Each weekly run uses this many queries from the list below, then moves on to the next ones.
+# `forge-knowledge radar-queries` applies the limit; the agent does not choose.
+query_rotation:
+  per_run: 5
+
 weekly_queries:
   - "agent protocol production postmortem MCP release security"
   - "coding agent production postmortem durable execution sandbox"

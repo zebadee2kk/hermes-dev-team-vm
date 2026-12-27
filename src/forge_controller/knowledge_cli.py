@@ -4,6 +4,7 @@ import argparse
 import asyncio
 import json
 import os
+import sys
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -22,6 +23,7 @@ from .knowledge import (
 )
 from .knowledge_assurance import CompiledKnowledgeAssurance, StructuredWikiPage
 from .persistence import make_engine, make_session_factory
+from .radar_rotation import RadarPolicyError, load_queries
 from .repository import AssuranceRepository
 
 
@@ -55,6 +57,9 @@ def build_parser() -> argparse.ArgumentParser:
     signal = commands.add_parser("signal", help="score a technology candidate evidence packet")
     for name in CandidateSignalInput.model_fields:
         signal.add_argument(f"--{name.replace('_', '-')}", action="store_true")
+
+    radar = commands.add_parser("radar-queries", help="print this week's technology radar queries")
+    radar.add_argument("--policy", default="config/technology-radar-sources.yaml")
 
     promotion = commands.add_parser(
         "promotion-check", help="check structural candidate promotion eligibility"
@@ -172,6 +177,17 @@ def main(argv: list[str] | None = None) -> int:
         payload = {name: bool(getattr(args, name)) for name in CandidateSignalInput.model_fields}
         assessment = assess_candidate_signal(CandidateSignalInput(**payload))
         _print_json(assessment.model_dump(mode="json"))
+        return 0
+
+    if args.command == "radar-queries":
+        try:
+            queries = load_queries(args.policy, datetime.now(UTC).date())
+        except RadarPolicyError as exc:
+            print(f"radar query selection failed: {exc}", file=sys.stderr)
+            return 2
+        print("Selected radar queries for this week:")
+        for number, query in enumerate(queries, start=1):
+            print(f"{number}. {query}")
         return 0
 
     if args.command == "promotion-check":
