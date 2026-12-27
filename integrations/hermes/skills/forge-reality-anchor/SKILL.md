@@ -31,7 +31,7 @@ Reality Anchors bind engineering claims to observations outside the model's own 
 1. State one specific claim being verified. Completion criterion: `claim_ref` can identify exactly what the evidence supports.
 2. Execute the independent check using the appropriate Hermes tool. Prefer deterministic tests/CI for code, browser evidence for UI, measurements for performance, and explicit policy/owner records for governance. Completion criterion: an observation exists outside model-generated prose.
 3. Capture the workspace revision when code is involved, normally the current Git commit or exact worktree state. Record environment facts needed to interpret the result. Completion criterion: the observation can be tied to the artifact version it evaluated.
-4. Call `mcp_forge_assurance_record_reality_anchor` with `project_id`, `task_id`, anchor `type`, `claim_ref`, executor, workspace revision, environment, structured result, artifact references, and a concise reproduction instruction. Completion criterion: Forge returns the durable anchor id.
+4. Call `mcp_forge_assurance_record_reality_anchor` with `project_id`, `task_id`, anchor `type`, `claim_ref`, workspace revision, environment, structured result, artifact references, and a concise reproduction instruction. Leave `executor` out: Forge records your worker name from your task credential. Completion criterion: Forge returns the durable anchor id.
 5. Put the returned anchor id into the next Task Capsule checkpoint and Kanban completion/review metadata. Completion criterion: reviewers can traverse from the lifecycle record to the evidence.
 
 ## Pitfalls

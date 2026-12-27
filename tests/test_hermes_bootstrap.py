@@ -120,6 +120,8 @@ sys.exit(0)
         assert len(mcp_calls) == 1
         assert "FORGE_INTERNAL_URL=http://forge.invalid" in mcp_calls[0]
         assert f"FORGE_KNOWLEDGE_ROOT={ROOT / 'knowledge'}" in mcp_calls[0]
+        # Only the variable name is stored; Hermes fills in each worker's own credential.
+        assert "FORGE_ASSURANCE_TOKEN=${FORGE_ASSURANCE_TOKEN}" in mcp_calls[0]
         joined = " ".join(mcp_calls[0])
         assert "DATABASE_URL" not in joined
         assert "GROQ_API_KEY" not in joined

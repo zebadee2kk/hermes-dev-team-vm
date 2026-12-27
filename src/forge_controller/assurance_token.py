@@ -12,7 +12,7 @@ from base64 import urlsafe_b64decode, urlsafe_b64encode
 from binascii import Error as BinasciiError
 from datetime import datetime, timedelta
 
-from pydantic import AwareDatetime, BaseModel, ConfigDict, Field, ValidationError
+from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
 _PREFIX = "forge-task-v1"
 _MIN_KEY_BYTES = 32
@@ -65,13 +65,25 @@ def verify_token(key: str, token: str, *, now: datetime) -> AssuranceScope:
         _sign(key, body).encode(), signature.encode()
     ):
         raise AssuranceTokenError("task credential failed authentication")
-    try:
-        scope = AssuranceScope.model_validate_json(urlsafe_b64decode(body))
-    except (BinasciiError, ValidationError) as exc:
-        raise AssuranceTokenError("malformed task credential") from exc
+    scope = _read_scope(body)
     if now >= scope.expires_at:
         raise AssuranceTokenError("task credential has expired")
     return scope
+
+
+def describe_token(token: str) -> AssuranceScope:
+    """What a token says about itself, for display only. This does not check that it is genuine."""
+    parts = token.split(".")
+    if len(parts) != 3:
+        raise AssuranceTokenError("malformed task credential")
+    return _read_scope(parts[1])
+
+
+def _read_scope(body: str) -> AssuranceScope:
+    try:
+        return AssuranceScope.model_validate_json(urlsafe_b64decode(body))
+    except (BinasciiError, ValueError) as exc:
+        raise AssuranceTokenError("malformed task credential") from exc
 
 
 def _sign(key: str, body: str) -> str:

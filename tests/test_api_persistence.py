@@ -79,7 +79,7 @@ def test_durable_api_and_capsule_revision_guard(tmp_path) -> None:
     # A new app/controller process over the same DB recovers the durable capsule and deployment state.
     restarted = create_app(database_url=url, auto_create_schema=True)
     with TestClient(restarted) as client:
-        restored = client.get("/v1/capsules/T1")
+        restored = client.get("/v1/capsules/T1", headers=AUTH)
         assert restored.status_code == 200
         assert restored.json()["capsule_id"] == "C1"
         blocked = client.post("/v1/route", json={"capability": "coding", "sensitivity": "PUBLIC"})
@@ -113,7 +113,7 @@ def test_capsule_keeps_identity_across_monotonic_revisions(tmp_path) -> None:
         assert client.post("/v1/capsules", json=rewritten.model_dump(mode="json"), headers=AUTH).status_code == 409
         assert client.post("/v1/capsules", json=skipped.model_dump(mode="json"), headers=AUTH).status_code == 409
 
-        latest = client.get("/v1/capsules/T1")
+        latest = client.get("/v1/capsules/T1", headers=AUTH)
         assert latest.status_code == 200
         assert latest.json()["capsule_id"] == "C1"
         assert latest.json()["revision"] == 2
@@ -144,7 +144,7 @@ def test_capsule_identity_cannot_change_and_historical_replay_is_idempotent(tmp_
         # ...but rewriting history is not.
         response = client.post("/v1/capsules", json=rewritten_history.model_dump(mode="json"), headers=AUTH)
         assert response.status_code == 409
-        latest = client.get("/v1/capsules/T1").json()
+        latest = client.get("/v1/capsules/T1", headers=AUTH).json()
         assert (latest["capsule_id"], latest["revision"]) == ("C1", 2)
 
 

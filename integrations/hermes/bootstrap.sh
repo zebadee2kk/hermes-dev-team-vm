@@ -69,10 +69,14 @@ while IFS=$'\t' read -r lane model description; do
     hermes -p "$lane" config set fallback_model '' >/dev/null
   fi
 
-  # The MCP process receives only non-secret local paths/URLs. It does not receive
-  # DATABASE_URL, provider keys, the LiteLLM master key, or Sandbox Broker credentials.
+  # The MCP process receives local paths/URLs and the worker's own task credential. Hermes fills
+  # in the credential from the worker's environment when the worker starts (forge-worker-start), so
+  # only the variable name is stored here. The process does not receive DATABASE_URL, provider
+  # keys, the LiteLLM master key, or Sandbox Broker credentials.
   hermes -p "$lane" mcp remove forge-assurance >/dev/null 2>&1 || true
+  # shellcheck disable=SC2016  # stored literally; Hermes expands it
   hermes -p "$lane" mcp add forge-assurance \
+    --env 'FORGE_ASSURANCE_TOKEN=${FORGE_ASSURANCE_TOKEN}' \
     --command env \
     --args "FORGE_INTERNAL_URL=$FORGE_INTERNAL_URL" \
       "FORGE_KNOWLEDGE_ROOT=$FORGE_KNOWLEDGE_ROOT" \
