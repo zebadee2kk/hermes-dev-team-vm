@@ -17,6 +17,21 @@ if ! command -v hermes >/dev/null 2>&1; then
   exit 1
 fi
 
+# Hermes skips a skill it cannot find and runs the job anyway, so stop before changing anything
+# if the base profile lacks a skill or holds a different version of it.
+unusable_skills=()
+for skill_name in forge-tech-radar forge-knowledge-compiler; do
+  if ! cmp -s "$ROOT_DIR/integrations/hermes/skills/$skill_name/SKILL.md" \
+    "$HERMES_HOME_DIR/skills/$skill_name/SKILL.md"; then
+    unusable_skills+=("$skill_name")
+  fi
+done
+if [[ "${#unusable_skills[@]}" -gt 0 ]]; then
+  echo "Skills missing or different from this checkout: ${unusable_skills[*]}" >&2
+  echo "Expected in $HERMES_HOME_DIR/skills. Run integrations/hermes/bootstrap.sh to install them, then run this script again. No job was created." >&2
+  exit 1
+fi
+
 mkdir -p "$HERMES_SCRIPT_DIR"
 chmod +x "$ROOT_DIR/integrations/hermes/knowledge-maintenance.sh"
 chmod +x "$ROOT_DIR/integrations/hermes/knowledge-digest.sh"

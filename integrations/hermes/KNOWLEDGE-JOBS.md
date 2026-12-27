@@ -27,7 +27,15 @@ hermes tools
 - The checkout is clean and on the reviewed commit. The jobs run scripts from this folder, so do not move it later.
 - `forge-knowledge` is found. The gateway service must find it on its own `PATH` too.
 - The scheduler is running.
-- `forge-tech-radar` and `forge-knowledge-compiler` are in the skills list. `bootstrap.sh` copies them to the worker lanes only, not to the default profile that owns these jobs. If they are missing, Hermes still runs the radar, but without its rules.
+- `forge-tech-radar` and `forge-knowledge-compiler` are in the skills list. `bootstrap.sh` copies them to the default profile, which owns these jobs. The installer stops if one is missing or differs from this checkout. To install only these two:
+
+  ```bash
+  for skill in forge-tech-radar forge-knowledge-compiler; do
+    mkdir -p "${HERMES_HOME:-$HOME/.hermes}/skills/$skill"
+    cp "integrations/hermes/skills/$skill/SKILL.md" "${HERMES_HOME:-$HOME/.hermes}/skills/$skill/"
+  done
+  ```
+
 - In `hermes tools`, the `cron` platform has web access only: no terminal, file or Kanban tools. This setting applies to every agent job without its own tool list.
 
 ## 2. Remove an old radar job
