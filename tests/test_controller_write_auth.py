@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+from datetime import UTC, datetime, timedelta
 
 import httpx
 import pytest
@@ -9,6 +10,7 @@ from fastapi.testclient import TestClient
 from sqlalchemy import func, select
 
 from forge_controller.api import create_app
+from forge_controller.assurance_token import issue_token
 from forge_controller.contracts import InferenceDeployment, RealityAnchor, TaskCapsule
 from forge_controller.evidence_cli import EvidenceError, submit_anchor
 from forge_controller.mcp_server import ForgeAssuranceClient
@@ -23,6 +25,7 @@ from forge_controller.persistence import (
 
 CONTROL_KEY = "c" * 64
 WRITER_KEY = "w" * 64
+SIGNING_KEY = "s" * 64
 GATEWAY_KEY = "g" * 64
 
 
@@ -85,6 +88,8 @@ UNAUTHENTICATED_ALLOWLIST = {
 def env(monkeypatch):
     monkeypatch.setenv("FORGE_CONTROL_KEY", CONTROL_KEY)
     monkeypatch.setenv("FORGE_ASSURANCE_WRITE_KEY", WRITER_KEY)
+    monkeypatch.setenv("FORGE_ASSURANCE_SIGNING_KEY", SIGNING_KEY)
+    monkeypatch.delenv("FORGE_ALLOW_SHARED_ASSURANCE_KEY", raising=False)
     monkeypatch.setenv("FORGE_GATEWAY_KEY", GATEWAY_KEY)
     return monkeypatch
 
@@ -101,6 +106,13 @@ def _seed_deployment(client: TestClient) -> None:
         "/v1/deployments", json=DEPLOYMENT.model_dump(mode="json"), headers=_bearer(CONTROL_KEY)
     )
     assert response.status_code == 200
+
+
+def _token(client: TestClient, **changes) -> str:
+    scope = {"project_id": "P1", "task_id": "T1", "subject_id": "worker-1", **changes}
+    response = client.post("/v1/assurance/tokens", json=scope, headers=_bearer(CONTROL_KEY))
+    assert response.status_code == 200, response.text
+    return response.json()["token"]
 
 
 def _rows(client: TestClient, record) -> int:
@@ -166,6 +178,7 @@ def test_writes_fail_closed_when_no_credential_is_configured(
 ) -> None:
     monkeypatch.delenv("FORGE_CONTROL_KEY", raising=False)
     monkeypatch.delenv("FORGE_ASSURANCE_WRITE_KEY", raising=False)
+    monkeypatch.delenv("FORGE_ASSURANCE_SIGNING_KEY", raising=False)
     with _client(tmp_path) as client:
         before = _rows(client, record)
         # Even a request that looks authenticated is refused when nothing is configured.
@@ -177,11 +190,11 @@ def test_writes_fail_closed_when_no_credential_is_configured(
 def test_authorised_flows_still_work(tmp_path, env) -> None:
     with _client(tmp_path) as client:
         control = _bearer(CONTROL_KEY)
-        writer = _bearer(WRITER_KEY)
+        writer = _bearer(_token(client))
         assert client.post("/v1/projects", json={"project_id": "P1", "name": "d"},
                            headers=control).status_code == 200
         _seed_deployment(client)
-        # Worker lane: narrow writer key checkpoints capsules and records anchors.
+        # Worker lane: a task credential checkpoints capsules and records anchors.
         assert client.post("/v1/capsules", json=CAPSULE.model_dump(mode="json"),
                            headers=writer).status_code == 200
         assert client.post("/v1/anchors", json=ANCHOR.model_dump(mode="json"),
@@ -198,10 +211,16 @@ def test_authorised_flows_still_work(tmp_path, env) -> None:
         assert _rows(client, QuotaObservationRow) == 1
 
 
-def test_writer_key_alone_is_enough_for_assurance_writes(tmp_path, monkeypatch) -> None:
+def test_shared_writer_key_works_only_when_explicitly_allowed(tmp_path, monkeypatch) -> None:
     monkeypatch.delenv("FORGE_CONTROL_KEY", raising=False)
     monkeypatch.setenv("FORGE_ASSURANCE_WRITE_KEY", WRITER_KEY)
+    monkeypatch.setenv("FORGE_ASSURANCE_SIGNING_KEY", SIGNING_KEY)
+    monkeypatch.delenv("FORGE_ALLOW_SHARED_ASSURANCE_KEY", raising=False)
     with _client(tmp_path) as client:
+        for path, body in (("/v1/capsules", CAPSULE), ("/v1/anchors", ANCHOR)):
+            assert client.post(path, json=body.model_dump(mode="json"),
+                               headers=_bearer(WRITER_KEY)).status_code == 401
+        monkeypatch.setenv("FORGE_ALLOW_SHARED_ASSURANCE_KEY", "true")
         assert client.post("/v1/capsules", json=CAPSULE.model_dump(mode="json"),
                            headers=_bearer(WRITER_KEY)).status_code == 200
         # Control-only writes still fail closed without a control key.
@@ -267,7 +286,7 @@ def test_mcp_facade_sends_writer_credential_for_assurance_writes() -> None:
             await client.record_reality_anchor(ANCHOR)
             # No credential configured at all: refuse locally rather than send anonymously.
             bare = ForgeAssuranceClient("http://forge.invalid", client=http)
-            with pytest.raises(RuntimeError, match="FORGE_ASSURANCE_WRITE_KEY"):
+            with pytest.raises(RuntimeError, match="FORGE_ASSURANCE_TOKEN"):
                 await bare.checkpoint_capsule(CAPSULE)
 
     asyncio.run(scenario())
@@ -287,10 +306,100 @@ def test_evidence_cli_submits_with_env_credential(monkeypatch) -> None:
     monkeypatch.setattr(httpx, "post", fake_post)
     monkeypatch.delenv("FORGE_CONTROL_KEY", raising=False)
     monkeypatch.delenv("FORGE_ASSURANCE_WRITE_KEY", raising=False)
-    with pytest.raises(EvidenceError, match="FORGE_ASSURANCE_WRITE_KEY"):
+    with pytest.raises(EvidenceError, match="FORGE_ASSURANCE_TOKEN"):
         submit_anchor(ANCHOR, "http://127.0.0.1:8080")
     assert captured == {}
 
+    monkeypatch.setenv("FORGE_ASSURANCE_TOKEN", "task-token")
     monkeypatch.setenv("FORGE_ASSURANCE_WRITE_KEY", WRITER_KEY)
     submit_anchor(ANCHOR, "http://127.0.0.1:8080")
-    assert captured["headers"] == {"Authorization": f"Bearer {WRITER_KEY}"}
+    assert captured["headers"] == {"Authorization": "Bearer task-token"}
+
+
+@pytest.mark.parametrize(("method", "path", "body", "record"), ASSURANCE_WRITES)
+@pytest.mark.parametrize("scope", [{"task_id": "T2"}, {"project_id": "P2"}])
+def test_worker_cannot_write_for_another_task(
+    tmp_path, env, method, path, body, record, scope
+) -> None:
+    with _client(tmp_path) as client:
+        other = _bearer(_token(client, **scope))
+        assert _send(client, method, path, body, other).status_code == 403
+        assert _rows(client, record) == 0
+        assert _send(client, method, path, body, _bearer(_token(client))).status_code == 200
+
+
+def test_evidence_is_recorded_under_the_worker_in_the_credential(tmp_path, env) -> None:
+    with _client(tmp_path) as client:
+        writer = _bearer(_token(client))
+        body = ANCHOR.model_dump(mode="json")
+        forged = body | {"executor": "reviewer-1"}
+        assert client.post("/v1/anchors", json=forged, headers=writer).status_code == 403
+        assert _rows(client, RealityAnchorRow) == 0
+        assert client.post("/v1/anchors", json=body, headers=writer).json()["executor"] == "worker-1"
+        stored = client.get("/v1/anchors?task_id=T1", headers=_bearer(CONTROL_KEY)).json()
+        assert [anchor["executor"] for anchor in stored] == ["worker-1"]
+
+
+def test_changed_expired_or_foreign_task_credentials_are_refused(tmp_path, env) -> None:
+    body = CAPSULE.model_dump(mode="json")
+    now = datetime.now(UTC)
+    scope = {"project_id": "P1", "task_id": "T1", "subject_id": "worker-1", "ttl_minutes": 5}
+    expired, _ = issue_token(SIGNING_KEY, **scope, now=now - timedelta(minutes=6))
+    foreign, _ = issue_token("x" * 64, **scope, now=now)
+    with _client(tmp_path) as client:
+        prefix, _, signature = _token(client, task_id="T2").split(".")
+        _, wanted, _ = foreign.split(".")
+        swapped = f"{prefix}.{wanted}.{signature}"
+        for token in (expired, foreign, swapped, f"{prefix}.", f"{prefix}.a.b.c", f"{prefix}.é.é"):
+            headers = {"Authorization": f"Bearer {token}".encode("latin-1")}
+            assert client.post("/v1/capsules", json=body, headers=headers).status_code == 401, token
+        assert _rows(client, TaskCapsuleRow) == 0
+
+
+@pytest.mark.parametrize("key", [None, "too-short"])
+def test_task_credentials_need_a_strong_signing_key(tmp_path, env, key) -> None:
+    token, _ = issue_token(
+        SIGNING_KEY, project_id="P1", task_id="T1", subject_id="w", ttl_minutes=5,
+        now=datetime.now(UTC),
+    )
+    if key is None:
+        env.delenv("FORGE_ASSURANCE_SIGNING_KEY")
+    else:
+        env.setenv("FORGE_ASSURANCE_SIGNING_KEY", key)
+    scope = {"project_id": "P1", "task_id": "T1", "subject_id": "w"}
+    with _client(tmp_path) as client:
+        issue = client.post("/v1/assurance/tokens", json=scope, headers=_bearer(CONTROL_KEY))
+        assert issue.status_code == 503
+        write = client.post(
+            "/v1/capsules", json=CAPSULE.model_dump(mode="json"), headers=_bearer(token)
+        )
+        assert write.status_code == 503
+
+
+def test_only_the_control_plane_can_issue_task_credentials(tmp_path, env) -> None:
+    scope = {"project_id": "P1", "task_id": "T2", "subject_id": "worker-1"}
+    with _client(tmp_path) as client:
+        for key in (WRITER_KEY, GATEWAY_KEY, _token(client), "wrong"):
+            response = client.post("/v1/assurance/tokens", json=scope, headers=_bearer(key))
+            assert response.status_code == 401
+        too_long = scope | {"ttl_minutes": 481}
+        response = client.post("/v1/assurance/tokens", json=too_long, headers=_bearer(CONTROL_KEY))
+        assert response.status_code == 422
+
+
+def test_a_task_credential_gives_no_other_access(tmp_path, env) -> None:
+    with _client(tmp_path) as client:
+        _seed_deployment(client)
+        token = _bearer(_token(client))
+        for method, path, body, _ in CONTROL_WRITES:
+            assert _send(client, method, path, body, token).status_code == 401
+        assert client.get("/v1/anchors?task_id=T1", headers=token).status_code == 401
+
+
+def test_capsule_cannot_move_to_another_project(tmp_path, env) -> None:
+    with _client(tmp_path) as client:
+        control = _bearer(CONTROL_KEY)
+        moved = CAPSULE.model_copy(update={"revision": 2, "project_id": "P2"})
+        first = client.post("/v1/capsules", json=CAPSULE.model_dump(mode="json"), headers=control)
+        second = client.post("/v1/capsules", json=moved.model_dump(mode="json"), headers=control)
+        assert (first.status_code, second.status_code) == (200, 409)
