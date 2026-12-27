@@ -14,7 +14,7 @@ The command validates the report, constructs a typed `RealityAnchor`, prints the
 
 By default, submission is allowed only to loopback (`localhost`, `127.0.0.1`, `::1`). A remote controller requires the explicit `--allow-remote-controller` flag so evidence cannot silently leave the host.
 
-Submission is authenticated: the controller refuses unauthenticated anchor writes. The CLI sends `FORGE_ASSURANCE_WRITE_KEY` (the narrow worker credential for capsule/anchor writes) or, failing that, `FORGE_CONTROL_KEY` as a bearer token. The key is read only from the environment, never from a command-line argument, and submission fails before any request is made if neither is set.
+Submission is authenticated: the controller refuses unauthenticated anchor writes. The CLI sends `FORGE_ASSURANCE_TOKEN` (a short-lived credential for one worker on one task) or, failing that, `FORGE_ASSURANCE_WRITE_KEY` or `FORGE_CONTROL_KEY` as a bearer token. The controller refuses the shared `FORGE_ASSURANCE_WRITE_KEY` by default. The key is read only from the environment, never from a command-line argument, and submission fails before any request is made if none is set.
 
 ## Hash binding
 

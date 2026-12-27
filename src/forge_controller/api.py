@@ -3,11 +3,21 @@ from __future__ import annotations
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from hmac import compare_digest
 
 from fastapi import FastAPI, HTTPException, Request, Response
-from pydantic import BaseModel
+from pydantic import AwareDatetime, BaseModel, Field
 
+from .assurance_token import (
+    MAX_TTL_MINUTES,
+    AssuranceScope,
+    AssuranceTokenError,
+    issue_token,
+    looks_like_token,
+    usable_key,
+    verify_token,
+)
 from .contracts import InferenceDeployment, RealityAnchor, TaskCapsule
 from .decision import classify_decision
 from .governance_api import _authorize_control
@@ -36,6 +46,18 @@ from .repository import AssuranceRepository, CapsuleRevisionConflict
 class ProjectCreate(BaseModel):
     project_id: str
     name: str
+
+
+class AssuranceTokenRequest(BaseModel):
+    project_id: str = Field(min_length=1, max_length=128)
+    task_id: str = Field(min_length=1, max_length=128)
+    subject_id: str = Field(min_length=1, max_length=128)
+    ttl_minutes: int = Field(default=60, ge=1, le=MAX_TTL_MINUTES)
+
+
+class AssuranceTokenResponse(BaseModel):
+    token: str
+    expires_at: AwareDatetime
 
 
 def create_app(
@@ -133,9 +155,22 @@ def create_app(
         await repository(request).create_project(payload.project_id, payload.name)
         return payload
 
+    @app.post("/v1/assurance/tokens", response_model=AssuranceTokenResponse)
+    async def assurance_token(
+        payload: AssuranceTokenRequest, request: Request, response: Response
+    ) -> AssuranceTokenResponse:
+        """Issue a credential for one worker on one task. Only the control plane may ask."""
+        _authorize_control(request)
+        key = os.environ.get("FORGE_ASSURANCE_SIGNING_KEY")
+        if key is None or not usable_key(key):
+            raise HTTPException(status_code=503, detail="Forge assurance signing is not configured")
+        token, scope = issue_token(key, **payload.model_dump(), now=datetime.now(UTC))
+        response.headers["Cache-Control"] = "no-store"
+        return AssuranceTokenResponse(token=token, expires_at=scope.expires_at)
+
     @app.post("/v1/capsules", response_model=TaskCapsule)
     async def capsule_checkpoint(capsule: TaskCapsule, request: Request) -> TaskCapsule:
-        _authorize_assurance_write(request)
+        _authorize_assurance_write(request, capsule.project_id, capsule.task_id)
         try:
             await repository(request).save_capsule(capsule)
         except CapsuleRevisionConflict as exc:
@@ -170,7 +205,14 @@ def create_app(
 
     @app.post("/v1/anchors", response_model=RealityAnchor)
     async def anchor_record(anchor: RealityAnchor, request: Request) -> RealityAnchor:
-        _authorize_assurance_write(request)
+        scope = _authorize_assurance_write(request, anchor.project_id, anchor.task_id)
+        if scope is not None:
+            # The credential names the worker, so a worker cannot sign evidence as another one.
+            if anchor.executor not in (None, scope.subject_id):
+                raise HTTPException(
+                    status_code=403, detail="executor does not match the task credential"
+                )
+            anchor = anchor.model_copy(update={"executor": scope.subject_id})
         await repository(request).record_anchor(anchor)
         return anchor
 
@@ -241,28 +283,45 @@ def _authorize_model_gateway(request: Request) -> None:
         raise HTTPException(status_code=401, detail="invalid Forge gateway credential")
 
 
-def _authorize_assurance_write(request: Request) -> None:
-    """Task Capsule / Reality Anchor writes.
+def _authorize_assurance_write(
+    request: Request, project_id: str, task_id: str
+) -> AssuranceScope | None:
+    """Authorise a Task Capsule or Reality Anchor write for one task.
 
-    Accepts the control credential, or the narrower assurance-writer credential that worker
-    lanes hold instead of the control key (which can also resolve owner decisions). Fails closed
-    when neither is configured; the gateway credential is never accepted here.
+    Workers present a task credential, which is valid for one project, task and worker; its
+    scope is returned. The control credential may write for any task and returns None.
+
+    The shared FORGE_ASSURANCE_WRITE_KEY can also write for any task, so it is accepted only
+    while FORGE_ALLOW_SHARED_ASSURANCE_KEY is "true". Fails closed when nothing is configured;
+    the gateway credential is never accepted here.
     """
-    accepted = [
-        key
-        for key in (
-            os.environ.get("FORGE_CONTROL_KEY"),
-            os.environ.get("FORGE_ASSURANCE_WRITE_KEY"),
-        )
-        if key
-    ]
-    if not accepted:
+    control = os.environ.get("FORGE_CONTROL_KEY")
+    signing = os.environ.get("FORGE_ASSURANCE_SIGNING_KEY")
+    shared = None
+    if os.environ.get("FORGE_ALLOW_SHARED_ASSURANCE_KEY", "false").lower() == "true":
+        shared = os.environ.get("FORGE_ASSURANCE_WRITE_KEY")
+    if not (control or signing or shared):
         raise HTTPException(status_code=503, detail="Forge control credential is not configured")
+
     supplied = _bearer(request)
+    if looks_like_token(supplied):
+        if signing is None or not usable_key(signing):
+            raise HTTPException(status_code=503, detail="Forge assurance signing is not configured")
+        try:
+            scope = verify_token(signing, supplied, now=datetime.now(UTC))
+        except AssuranceTokenError as exc:
+            raise HTTPException(status_code=401, detail=str(exc)) from exc
+        if (scope.project_id, scope.task_id) != (project_id, task_id):
+            raise HTTPException(
+                status_code=403, detail="task credential does not cover this project and task"
+            )
+        return scope
+
     # Compare against every configured key so timing does not reveal which one matched.
-    matched = [compare_digest(supplied, key) for key in accepted]
+    matched = [compare_digest(supplied.encode(), key.encode()) for key in (control, shared) if key]
     if not supplied or not any(matched):
         raise HTTPException(status_code=401, detail="invalid Forge assurance credential")
+    return None
 
 
 app = create_app()

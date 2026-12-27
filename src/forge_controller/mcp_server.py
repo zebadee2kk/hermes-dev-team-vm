@@ -118,11 +118,11 @@ class ForgeAssuranceClient:
                 raise RuntimeError("FORGE_CONTROL_KEY is required for governed trust ingestion")
             headers["Authorization"] = f"Bearer {self.control_key}"
         elif require_writer:
-            # Prefer the narrow assurance-writer credential; workers need not hold the control key.
+            # Workers use a task credential; they need not hold the control key.
             key = self.writer_key or self.control_key
             if not key:
                 raise RuntimeError(
-                    "FORGE_ASSURANCE_WRITE_KEY (or FORGE_CONTROL_KEY) is required for assurance writes"
+                    "FORGE_ASSURANCE_TOKEN (or FORGE_ASSURANCE_WRITE_KEY) is required for assurance writes"
                 )
             headers["Authorization"] = f"Bearer {key}"
         try:
@@ -145,7 +145,8 @@ def _client() -> ForgeAssuranceClient:
     return ForgeAssuranceClient(
         os.environ.get("FORGE_INTERNAL_URL", "http://127.0.0.1:8080"),
         control_key=os.environ.get("FORGE_CONTROL_KEY"),
-        writer_key=os.environ.get("FORGE_ASSURANCE_WRITE_KEY"),
+        writer_key=os.environ.get("FORGE_ASSURANCE_TOKEN")
+        or os.environ.get("FORGE_ASSURANCE_WRITE_KEY"),
     )
 
 

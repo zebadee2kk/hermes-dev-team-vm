@@ -75,6 +75,10 @@ class AssuranceRepository:
                         raise CapsuleRevisionConflict(
                             f"expected revision {latest.revision + 1}, got {capsule.revision}"
                         )
+                    if capsule.project_id != latest.project_id:
+                        raise CapsuleRevisionConflict(
+                            f"project for task {capsule.task_id} cannot change"
+                        )
                     # A task's capsule keeps one identity for its whole life.
                     if capsule.capsule_id != latest.capsule_id:
                         raise CapsuleRevisionConflict(
