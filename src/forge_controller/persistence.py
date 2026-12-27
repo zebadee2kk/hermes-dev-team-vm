@@ -51,6 +51,18 @@ class TaskCapsuleRow(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
 
 
+class TaskLeaseRow(Base):
+    """The newest lease number seen for a task. Only credentials with this number may write."""
+
+    __tablename__ = "task_leases"
+
+    task_id: Mapped[str] = mapped_column(String(128), primary_key=True)
+    project_id: Mapped[str] = mapped_column(String(128), index=True)
+    subject_id: Mapped[str] = mapped_column(String(128))
+    lease: Mapped[int] = mapped_column(Integer)
+    updated_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow)
+
+
 class SemanticNodeRow(Base):
     __tablename__ = "semantic_nodes"
 
