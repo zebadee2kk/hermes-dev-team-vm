@@ -37,7 +37,7 @@ Before creating a compile proposal, require trusted acquisition of the primary a
 
 When running from Hermes cron:
 
-1. inspect only the requested time window;
+1. inspect only the requested time window, and run only the queries selected in the script output;
 2. use the source policy and high-signal scorer;
 3. `IGNORE` items are dropped;
 4. `WATCH` items may appear in the concise report but do not create implementation work;

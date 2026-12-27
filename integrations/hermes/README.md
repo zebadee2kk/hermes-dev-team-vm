@@ -74,7 +74,7 @@ Default jobs:
 
 - `Forge knowledge lint` — daily script-only job. Uses no LLM tokens; actionable findings are queued onto Hermes Kanban with an idempotency key and the `forge-knowledge-compiler` Skill.
 - `Forge knowledge digest` — daily script-only health/count digest. Uses no LLM tokens.
-- `Forge weekly technology radar` — weekly agent scan using `config/technology-radar-sources.yaml`, `forge-tech-radar`, and `forge-knowledge-compiler`. It may create `TEST`-tier research/triage tasks but may not install, adopt, compile, change policy, or promote technology.
+- `Forge weekly technology radar` — weekly agent scan using `config/technology-radar-sources.yaml`, `forge-tech-radar`, and `forge-knowledge-compiler`. It may create `TEST`-tier research/triage tasks but may not install, adopt, compile, change policy, or promote technology. A pre-run script, `forge-knowledge radar-queries`, picks the queries for the week (`query_rotation.per_run` in the config), so a longer query list does not make a run longer. The installer does not change a job that already exists: remove an older radar job first, then run the installer again.
 
 `FORGE_KNOWLEDGE_DELIVER` defaults to `local`; set it to a configured Hermes delivery target such as Telegram when desired. The cron platform should expose only the web/research and Kanban toolsets required by the weekly radar. Cron-run sessions cannot create additional cron jobs, matching Forge's runaway-scheduling constraint.
 

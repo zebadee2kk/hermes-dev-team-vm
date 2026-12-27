@@ -78,8 +78,15 @@ sys.exit(0)
         radar.index("--skill") : radar.index("--skill") + 2
     ]
     assert "forge-knowledge-compiler" in radar
+    assert ["--script", "forge-radar-queries.sh"] == radar[
+        radar.index("--script") : radar.index("--script") + 2
+    ]
+    radar_wrapper = hermes_home / "scripts/forge-radar-queries.sh"
+    assert str(ROOT / "integrations/hermes/radar-queries.sh") in radar_wrapper.read_text()
     assert "--workdir" in radar and str(ROOT) in radar
     prompt = radar[3]
+    assert "Run only the queries listed in the script output" in prompt
+    assert "run no searches" in prompt
     assert "Do not install" in prompt
     assert "promote" in prompt
     assert "Trust Envelope" in prompt

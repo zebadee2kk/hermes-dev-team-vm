@@ -180,7 +180,7 @@ Default definitions:
 
 - **daily knowledge lint** — no-agent script; no inference. Clean runs are silent/short. Findings create an idempotent Hermes Kanban repair task rather than mutating the wiki directly;
 - **daily knowledge digest** — no-agent script producing compact counts/health;
-- **weekly technology radar** — agent job with the radar/compiler Skills. It can report WATCH items and create idempotent research tasks for TEST-tier items with concrete primary artifacts. It may not install, execute, adopt, compile active knowledge, change policy or promote a candidate.
+- **weekly technology radar** — agent job with the radar/compiler Skills. A pre-run script gives it a fixed number of queries each week and rotates through the whole list. It can report WATCH items and create idempotent research tasks for TEST-tier items with concrete primary artifacts. It may not install, execute, adopt, compile active knowledge, change policy or promote a candidate.
 
 No-agent wrappers are materialized under Hermes' script sandbox and bind the versioned repo/knowledge paths before calling the repo-owned scripts. The weekly radar uses the repo as its workdir and should receive only the research/web and Kanban capabilities it needs.
 
