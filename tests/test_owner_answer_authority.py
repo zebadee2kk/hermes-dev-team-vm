@@ -26,12 +26,14 @@ from forge_controller.telegram_governance import ForgeGovernanceClient
 KEYS = {
     "FORGE_CONTROL_KEY": "c" * 32,
     "FORGE_OWNER_ACTION_KEY": "o" * 32,
+    "FORGE_DECISIONS_READ_KEY": "r" * 32,
     "FORGE_GATEWAY_KEY": "g" * 32,
     "FORGE_ASSURANCE_SIGNING_KEY": "s" * 32,
     "FORGE_ASSURANCE_ISSUE_KEY": "i" * 32,
     "FORGE_ASSURANCE_WRITE_KEY": "w" * 32,
 }
 CONTROL, OWNER = KEYS["FORGE_CONTROL_KEY"], KEYS["FORGE_OWNER_ACTION_KEY"]
+READ = KEYS["FORGE_DECISIONS_READ_KEY"]
 ACTION = "/v1/governance/decisions/D1/owner-action"
 
 
@@ -94,6 +96,7 @@ def _events(client, kind):
 # Every governance endpoint with a valid body, and the only keys that it accepts.
 GOVERNANCE = [
     ("POST", "/v1/governance/decisions", _decision("D2"), {CONTROL}),
+    ("GET", "/v1/governance/decisions", None, {READ}),
     ("GET", "/v1/governance/decisions/{decision_id}", None, {CONTROL, OWNER}),
     ("POST", "/v1/governance/decisions/{decision_id}/owner-action", _answer(), {OWNER}),
     (
@@ -145,8 +148,9 @@ def test_the_matrix_covers_every_governance_route() -> None:
     assert routes == {(method, path.split("?")[0]) for method, path, _, _ in GOVERNANCE}
 
 
-def test_the_owner_key_opens_nothing_outside_governance(client) -> None:
-    owner = _bearer(OWNER)
+@pytest.mark.parametrize("key", [OWNER, READ])
+def test_the_owner_side_keys_open_nothing_outside_governance(client, key) -> None:
+    owner = _bearer(key)
     assert client.post(
         "/v1/projects", json={"project_id": "P2", "name": "x"}, headers=owner
     ).status_code == 401

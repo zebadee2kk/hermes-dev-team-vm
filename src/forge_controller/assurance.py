@@ -80,6 +80,12 @@ class DecisionRecord(BaseModel):
     supersedes: str | None = None
     # Empty in records from before the owner credential, also when they have an owner_action.
     answers: list[OwnerAnswer] = Field(default_factory=list)
+    # What the owner is told. None in records from before these fields.
+    why_now: str | None = None
+    yes_effect: str | None = None
+    no_effect: str | None = None
+    # As stated by the program that created the decision. Not verified.
+    asked_by: str | None = None
 
 
 class CapabilityScoreRecord(BaseModel):
