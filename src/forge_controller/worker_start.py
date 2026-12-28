@@ -25,6 +25,7 @@ DEFAULT_TTL_MINUTES = 240
 # A worker must never receive these, even when the dispatcher's own environment holds them.
 WITHHELD = (
     "FORGE_CONTROL_KEY",
+    "FORGE_OWNER_ACTION_KEY",
     "FORGE_ASSURANCE_SIGNING_KEY",
     "FORGE_ASSURANCE_ISSUE_KEY",
     "FORGE_ASSURANCE_WRITE_KEY",

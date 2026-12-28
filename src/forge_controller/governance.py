@@ -5,7 +5,7 @@ from enum import StrEnum
 
 from pydantic import BaseModel, ConfigDict, Field
 
-from .assurance import DecisionRecord, DecisionStatus
+from .assurance import DecisionRecord, DecisionStatus, OwnerAnswer
 from .models import AuthorityLevel, DecisionAction, DecisionClassification
 
 
@@ -108,9 +108,18 @@ def apply_owner_action(
     classification: DecisionClassification,
     action: DecisionAction,
     *,
+    answer_id: str,
+    actor: str,
+    channel: str,
+    answers_seen: int,
     evidence_refs: list[str] | None = None,
     now: datetime | None = None,
 ) -> DecisionTransition:
+    """Apply one authenticated answer.
+
+    ``answers_seen`` is the number of answers in the record that the channel read. If it is not
+    the number in the record now, the answer belongs to an older state and is refused.
+    """
     if record.status is not DecisionStatus.OPEN:
         raise GovernanceError("only open decisions can accept an owner action")
     if record.authority != classification.authority:
@@ -118,7 +127,21 @@ def apply_owner_action(
     timestamp = now or datetime.now(UTC)
     if timestamp.tzinfo is None or timestamp.utcoffset() is None:
         raise GovernanceError("decision timestamp must be timezone-aware")
+    if any(answer.answer_id == answer_id for answer in record.answers):
+        raise GovernanceError("this answer is already recorded")
+    if answers_seen != len(record.answers):
+        raise GovernanceError("the decision has changed since it was read")
     refs = list(dict.fromkeys([*record.evidence_refs, *(evidence_refs or [])]))
+    answers = [
+        *record.answers,
+        OwnerAnswer(
+            answer_id=answer_id,
+            action=action,
+            actor=actor,
+            channel=channel,
+            answered_at=timestamp,
+        ),
+    ]
 
     if action is DecisionAction.YES:
         updated = record.model_copy(
@@ -126,6 +149,7 @@ def apply_owner_action(
                 "status": DecisionStatus.RESOLVED,
                 "owner_action": action,
                 "evidence_refs": refs,
+                "answers": answers,
                 "resolved_at": timestamp,
             }
         )
@@ -141,6 +165,7 @@ def apply_owner_action(
                 "status": DecisionStatus.RESOLVED,
                 "owner_action": action,
                 "evidence_refs": refs,
+                "answers": answers,
                 "resolved_at": timestamp,
             }
         )
@@ -157,6 +182,7 @@ def apply_owner_action(
             update={
                 "owner_action": action,
                 "evidence_refs": refs,
+                "answers": answers,
             }
         )
         return DecisionTransition(
@@ -170,6 +196,7 @@ def apply_owner_action(
             update={
                 "owner_action": action,
                 "evidence_refs": refs,
+                "answers": answers,
             }
         )
         return DecisionTransition(

@@ -3,17 +3,18 @@
 **Status:** Proposed (owner decision pending on the assurance-writer scope)
 
 ## Context
-The controller accepted unauthenticated writes to projects, Task Capsules, Reality Anchors, Inference Deployments and quota observations, and the model gateway accepted any caller when `FORGE_GATEWAY_KEY` was unset. Worker lanes (the Hermes MCP assurance facade, `forge-evidence`) legitimately write capsules and anchors, but are deliberately not given `FORGE_CONTROL_KEY`, because that key also resolves owner decisions (agents must not approve their own escalation).
+The controller accepted unauthenticated writes to projects, Task Capsules, Reality Anchors, Inference Deployments and quota observations, and the model gateway accepted any caller when `FORGE_GATEWAY_KEY` was unset. Worker lanes (the Hermes MCP assurance facade, `forge-evidence`) legitimately write capsules and anchors, but are deliberately not given `FORGE_CONTROL_KEY`, because that key also resolved owner decisions (agents must not approve their own escalation; since ADR-0014 answers need a separate key).
 
 ## Decision
-Four kinds of bearer credential, each failing closed (503) when unconfigured:
+Five kinds of bearer credential, each failing closed (503) when unconfigured:
 
 | Credential | Accepted on |
 |---|---|
 | `FORGE_GATEWAY_KEY` | `/v1/models`, `/v1/chat/completions` only |
 | `FORGE_ASSURANCE_ISSUE_KEY` | `POST /v1/assurance/tokens` only |
 | Task credential, issued by `POST /v1/assurance/tokens` | `POST /v1/capsules`, `POST /v1/anchors`, for the one project and task it names; reading the latest capsule of tasks in that project |
-| `FORGE_CONTROL_KEY` | governance, projects, deployments, observations, evidence reads, issuing task credentials; also capsule/anchor writes |
+| `FORGE_OWNER_ACTION_KEY` | recording an owner answer, and reading one decision (ADR-0014) |
+| `FORGE_CONTROL_KEY` | governance except owner answers, projects, deployments, observations, evidence reads, issuing task credentials; also capsule/anchor writes |
 
 `/v1/route`, `/v1/quota/classify` and `/v1/decisions/classify` persist nothing and stay open; a structural test requires every other mutating route to authorise.
 

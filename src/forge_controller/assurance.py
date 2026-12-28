@@ -51,6 +51,18 @@ class DecisionStatus(StrEnum):
     SUPERSEDED = "SUPERSEDED"
 
 
+class OwnerAnswer(BaseModel):
+    """One answer of the owner, as recorded by Forge. Never changed afterwards."""
+
+    # Unique for one press of a button, so that a repeated delivery is recognised.
+    answer_id: str
+    action: DecisionAction
+    # Whom the channel authenticated, for example "telegram-user:123".
+    actor: str
+    channel: str
+    answered_at: datetime
+
+
 class DecisionRecord(BaseModel):
     decision_id: str
     project_id: str
@@ -66,6 +78,8 @@ class DecisionRecord(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     resolved_at: datetime | None = None
     supersedes: str | None = None
+    # Empty in records from before the owner credential, also when they have an owner_action.
+    answers: list[OwnerAnswer] = Field(default_factory=list)
 
 
 class CapabilityScoreRecord(BaseModel):

@@ -13,6 +13,7 @@ from forge_controller.api import create_app
 from forge_controller.assurance_token import issue_token
 from forge_controller.contracts import InferenceDeployment, RealityAnchor, TaskCapsule
 from forge_controller.evidence_cli import EvidenceError, submit_anchor
+from forge_controller.governance_api import router as governance_router
 from forge_controller.mcp_server import ForgeAssuranceClient
 from forge_controller.models import Capability, CostClass, Sensitivity
 from forge_controller.persistence import (
@@ -87,6 +88,7 @@ UNAUTHENTICATED_ALLOWLIST = {
 @pytest.fixture
 def env(monkeypatch):
     monkeypatch.setenv("FORGE_CONTROL_KEY", CONTROL_KEY)
+    monkeypatch.setenv("FORGE_OWNER_ACTION_KEY", "o" * 32)
     monkeypatch.setenv("FORGE_ASSURANCE_WRITE_KEY", WRITER_KEY)
     monkeypatch.setenv("FORGE_ASSURANCE_SIGNING_KEY", SIGNING_KEY)
     monkeypatch.delenv("FORGE_ALLOW_SHARED_ASSURANCE_KEY", raising=False)
@@ -166,7 +168,13 @@ def test_assurance_writer_key_cannot_resolve_owner_decisions(tmp_path, env) -> N
     with _client(tmp_path) as client:
         response = client.post(
             "/v1/governance/decisions/D1/owner-action",
-            json={"action": "YES"},
+            json={
+                "action": "YES",
+                "actor": "telegram-user:1",
+                "channel": "telegram",
+                "answer_id": "telegram:1",
+                "answers_seen": 0,
+            },
             headers=_bearer(WRITER_KEY),
         )
         assert response.status_code == 401
@@ -239,10 +247,12 @@ def test_every_mutating_route_is_authenticated_or_explicitly_allowlisted(tmp_pat
 
     with _client(tmp_path) as client:
         mutating = {}
-        for route in client.app.routes:
+        # app.routes does not list the routes of an included router in current FastAPI versions.
+        for route in [*client.app.routes, *governance_router.routes]:
             for method in getattr(route, "methods", set()) - {"GET", "HEAD", "OPTIONS"}:
                 mutating[(method, route.path)] = route.endpoint
     assert UNAUTHENTICATED_ALLOWLIST <= set(mutating)
+    assert ("POST", "/v1/governance/decisions/{decision_id}/owner-action") in mutating
     unguarded = [
         key
         for key, endpoint in sorted(mutating.items())
@@ -250,7 +260,8 @@ def test_every_mutating_route_is_authenticated_or_explicitly_allowlisted(tmp_pat
         and not any(
             call in inspect.getsource(endpoint)
             for call in ("_authorize_control(", "_authorize_assurance_write(",
-                         "_authorize_model_gateway(", "_authorize_token_issue(")
+                         "_authorize_model_gateway(", "_authorize_token_issue(",
+                         "_authorize_owner_action(")
         )
     ]
     assert unguarded == []

@@ -39,7 +39,7 @@ async def test_assurance_records_and_idempotent_events(tmp_path) -> None:
         )
     )
 
-    await repository.save_decision(
+    await repository.create_decision(
         DecisionRecord(
             decision_id="D1",
             project_id="P1",

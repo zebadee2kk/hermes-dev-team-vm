@@ -61,12 +61,19 @@ class FakeForge:
     def __init__(self, decisions: list[DecisionRecord]) -> None:
         self.decisions = {decision.decision_id: decision for decision in decisions}
         self.actions: list[tuple[str, DecisionAction]] = []
+        self.origins: list[dict[str, object]] = []
+        self.conflict = False
 
     def get_decision(self, decision_id: str) -> DecisionRecord | None:
         return self.decisions.get(decision_id)
 
-    def apply_action(self, decision_id: str, action: DecisionAction) -> dict[str, object]:
+    def apply_action(
+        self, decision_id: str, action: DecisionAction, **origin: object
+    ) -> dict[str, object]:
         self.actions.append((decision_id, action))
+        self.origins.append(origin)
+        if self.conflict:
+            return {"already_handled": True}
         decision = self.decisions[decision_id]
         if action in {DecisionAction.YES, DecisionAction.NO}:
             self.decisions[decision_id] = decision.model_copy(
@@ -238,6 +245,13 @@ def test_owner_callback_applies_action_and_persists_offset(tmp_path: Path) -> No
     ]
     assert service.poll_once(timeout=0) == 1
     assert forge.actions == [(decision.decision_id, DecisionAction.YES)]
+    assert forge.origins == [
+        {
+            "actor": f"telegram-user:{OWNER_USER}",
+            "answer_id": "telegram:cb-1",
+            "answers_seen": 0,
+        }
+    ]
     assert bot.answers == [("cb-1", "Approved")]
     assert bot.cleared == [(OWNER_CHAT, notification.message_id)]
     restored = store.load()
@@ -338,6 +352,55 @@ def test_defer_keeps_gate_open_and_daily_digest_resurfaces_only_safe_summary(
     assert "Safe deferred summary." in digest
     assert decision.question not in digest
     assert store.load().last_digest_date == "2026-08-16"
+
+
+def _press(codec, decision, message_id: int, action: DecisionAction) -> dict[str, object]:
+    return {
+        "update_id": 5,
+        "callback_query": {
+            "id": "cb-5",
+            "from": {"id": OWNER_USER},
+            "data": codec.encode(decision.decision_id, action),
+            "message": {
+                "message_id": message_id,
+                "chat": {"id": OWNER_CHAT, "type": "private"},
+            },
+        },
+    }
+
+
+def _notified(tmp_path: Path):
+    decision = _decision()
+    service, bot, forge, store, codec = _service(tmp_path, [decision])
+    notification = service.register_notification(
+        MobileNotificationRequest(
+            decision_id=decision.decision_id, mobile_safe=True, mobile_safe_summary="Safe."
+        )
+    )
+    return service, bot, forge, store, codec, decision, notification
+
+
+def test_a_refused_answer_keeps_the_buttons_while_the_decision_is_open(tmp_path: Path) -> None:
+    service, bot, forge, _, codec, decision, notification = _notified(tmp_path)
+    forge.conflict = True
+    bot.updates = [_press(codec, decision, notification.message_id, DecisionAction.DEFER)]
+    service.poll_once(timeout=0)
+    assert bot.answers == [("cb-5", "Already handled")]
+    assert bot.cleared == []
+
+
+def test_telegram_refusing_a_late_reply_does_not_block_later_answers(tmp_path: Path) -> None:
+    service, bot, forge, store, codec, decision, notification = _notified(tmp_path)
+
+    def refuse(*_args, **_kwargs):
+        raise TelegramGovernanceError("Telegram answerCallbackQuery failed with HTTP 400")
+
+    bot.answer_callback_query = refuse
+    bot.clear_keyboard = refuse
+    bot.updates = [_press(codec, decision, notification.message_id, DecisionAction.YES)]
+    assert service.poll_once(timeout=0) == 1
+    assert forge.actions == [(decision.decision_id, DecisionAction.YES)]
+    assert store.load().update_offset == 6
 
 
 def test_initialize_explicitly_switches_to_long_polling(tmp_path: Path) -> None:

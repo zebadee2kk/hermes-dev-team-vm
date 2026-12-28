@@ -71,7 +71,7 @@ Local delivery state is stored at `/var/lib/forge-telegram/state.json` by defaul
 - a bounded set of recently processed callback-query IDs;
 - last daily-digest date.
 
-The state file is written atomically and mode 0600. The Telegram offset advances only after an update is handled. A crash before acknowledgement therefore retries instead of silently dropping an owner action. YES/NO are additionally protected by the governance API's resolved-decision state.
+The state file is written atomically and mode 0600. The Telegram offset advances only after an update is handled. A crash before acknowledgement therefore retries instead of silently dropping an owner action. The governance API also refuses a repeated answer: each one carries the callback-query ID and the number of answers that the adapter saw.
 
 ## Daily digest
 
@@ -89,7 +89,7 @@ At the configured local hour (19:00 Europe/London in the example), the adapter s
 The systemd unit uses `LoadCredential=` for:
 
 - `telegram-bot-token`;
-- `forge-control-key`;
+- `forge-owner-action-key` (at least 32 characters; the same value as `FORGE_OWNER_ACTION_KEY` of the controller, and different from every other key);
 - `telegram-callback-hmac-key` (hex, at least 32 bytes);
 - `telegram-notify-api-key` (at least 32 characters).
 
@@ -103,7 +103,7 @@ Transport errors are sanitized so exceptions do not echo the Telegram Bot API UR
 sudo useradd --system --home /nonexistent --shell /usr/sbin/nologin forge-telegram || true
 sudo install -d -m 0700 /etc/forge/secrets
 sudo install -m 0600 /path/to/telegram-bot-token /etc/forge/secrets/telegram-bot-token
-sudo install -m 0600 /path/to/forge-control-key /etc/forge/secrets/forge-control-key
+sudo install -m 0600 /path/to/forge-owner-action-key /etc/forge/secrets/forge-owner-action-key
 openssl rand -hex 32 | sudo tee /etc/forge/secrets/telegram-callback-hmac-key.hex >/dev/null
 openssl rand -hex 32 | sudo tee /etc/forge/secrets/telegram-notify-api-key >/dev/null
 sudo chmod 0600 /etc/forge/secrets/telegram-*.key /etc/forge/secrets/telegram-*.hex 2>/dev/null || true
@@ -119,6 +119,20 @@ The governance channel must be the owner's private chat with the bot. Both `FORG
 
 The trusted Brain-side caller sends a notification to `/run/forge-telegram/notify.sock` only after it has decided what summary, if any, is safe to disclose externally. Wiring that call directly into decision creation is a deployment/integration step; it is intentionally not available to ordinary Hands.
 
+### Changing from the control key to the owner-action key
+
+The adapter no longer uses `forge-control-key`. Change the controller and the adapter together:
+
+1. Create one new random value of at least 32 characters. Set it as `FORGE_OWNER_ACTION_KEY` for the controller, and write it to the file `forge-owner-action-key` for the adapter.
+2. Stop the adapter. Telegram keeps button presses for up to 24 hours.
+3. Update and start the controller.
+4. Install the new unit file, run `daemon-reload` and start the adapter. Answer one test decision.
+5. Remove the file `forge-control-key` of the adapter.
+
+If only one side is new, no answer is recorded. The adapter tries the same button press again every five seconds until both sides fit. Without the new credential file the new unit does not start.
+
+To go back, install the older controller, adapter and unit file together, and restore the file `forge-control-key`. There is no database change to undo.
+
 ## Required live Reality Anchors
 
 Before using Telegram for real owner gates, prove:
@@ -130,4 +144,4 @@ Before using Telegram for real owner gates, prove:
 5. L3 omits DEFER;
 6. restart resumes from the persisted update offset without replaying an applied decision;
 7. daily digest includes only approved mobile-safe summaries plus restricted counts;
-8. bot token, Forge control key, callback key and notification transport key are absent from process arguments, project workspaces, logs and Hand environments.
+8. bot token, Forge owner-action key, callback key and notification transport key are absent from process arguments, project workspaces, logs and Hand environments.
