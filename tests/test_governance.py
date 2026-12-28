@@ -17,6 +17,13 @@ from forge_controller.governance import (
 from forge_controller.models import AuthorityLevel, DecisionAction, DecisionClassification
 
 NOW = datetime(2026, 8, 15, 23, 35, tzinfo=UTC)
+ORIGIN = {
+    "answer_id": "a1",
+    "actor": "owner",
+    "channel": "telegram",
+    "answers_seen": 0,
+    "now": NOW,
+}
 
 
 def _record(level: AuthorityLevel = AuthorityLevel.L2) -> DecisionRecord:
@@ -71,14 +78,14 @@ def test_prompt_exposes_only_four_owner_choices_and_l3_omits_defer() -> None:
 
 
 def test_yes_and_no_resolve_and_release_the_block() -> None:
-    yes = apply_owner_action(_record(), _classification(), DecisionAction.YES, now=NOW)
+    yes = apply_owner_action(_record(), _classification(), DecisionAction.YES, **ORIGIN)
     assert yes.disposition is DecisionDisposition.APPROVED
     assert yes.record.status is DecisionStatus.RESOLVED
     assert yes.record.owner_action is DecisionAction.YES
     assert yes.resume_task is True
     assert yes.keep_blocked is False
 
-    no = apply_owner_action(_record(), _classification(), DecisionAction.NO, now=NOW)
+    no = apply_owner_action(_record(), _classification(), DecisionAction.NO, **ORIGIN)
     assert no.disposition is DecisionDisposition.DENIED
     assert no.record.status is DecisionStatus.RESOLVED
     assert no.record.owner_action is DecisionAction.NO
@@ -86,13 +93,13 @@ def test_yes_and_no_resolve_and_release_the_block() -> None:
 
 
 def test_defer_and_more_info_keep_decision_open_and_task_blocked() -> None:
-    deferred = apply_owner_action(_record(), _classification(), DecisionAction.DEFER, now=NOW)
+    deferred = apply_owner_action(_record(), _classification(), DecisionAction.DEFER, **ORIGIN)
     assert deferred.disposition is DecisionDisposition.DEFERRED
     assert deferred.record.status is DecisionStatus.OPEN
     assert deferred.keep_blocked is True
     assert deferred.resume_task is False
 
-    more = apply_owner_action(_record(), _classification(), DecisionAction.MORE_INFO, now=NOW)
+    more = apply_owner_action(_record(), _classification(), DecisionAction.MORE_INFO, **ORIGIN)
     assert more.disposition is DecisionDisposition.NEEDS_INFO
     assert more.record.status is DecisionStatus.OPEN
     assert more.request_more_info is True
@@ -105,7 +112,7 @@ def test_l3_defer_is_rejected() -> None:
             _record(AuthorityLevel.L3),
             _classification(AuthorityLevel.L3, defer_allowed=False),
             DecisionAction.DEFER,
-            now=NOW,
+            **ORIGIN,
         )
 
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from collections.abc import Callable
 from datetime import datetime
 from uuid import uuid4
 
@@ -10,12 +11,15 @@ from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 from .assurance import (
     CapabilityScoreRecord,
     DecisionRecord,
+    DecisionStatus,
     LearningCandidate,
+    OwnerAnswer,
     SemanticEdge,
     SemanticNode,
 )
 from .assurance_token import AssuranceScope
 from .contracts import InferenceDeployment, RealityAnchor, TaskCapsule, TrustEnvelope
+from .governance import DecisionTransition
 from .models import (
     Availability,
     Capability,
@@ -45,6 +49,10 @@ from .persistence import (
 
 class CapsuleRevisionConflict(RuntimeError):
     pass
+
+
+class DecisionConflict(RuntimeError):
+    """The decision is not in the state that this change needs."""
 
 
 class StaleLease(RuntimeError):
@@ -329,28 +337,159 @@ class AssuranceRepository:
             raise KeyError("unknown Trust Envelope: " + ", ".join(missing))
         return [by_id[envelope_id] for envelope_id in envelope_ids]
 
-    async def save_decision(self, decision: DecisionRecord) -> None:
-        async with self.sessions.begin() as session:
-            row = await session.get(DecisionRow, decision.decision_id)
-            values = {
-                "project_id": decision.project_id,
-                "task_id": decision.task_id,
-                "authority": decision.authority.value,
-                "status": decision.status.value,
-                "payload": decision.model_dump(mode="json"),
-                "created_at": decision.created_at,
-                "resolved_at": decision.resolved_at,
-            }
-            if row is None:
-                session.add(DecisionRow(decision_id=decision.decision_id, **values))
-            else:
-                for key, value in values.items():
-                    setattr(row, key, value)
+    async def create_decision(self, decision: DecisionRecord) -> bool:
+        """Store a new decision. False if the id exists; that record is then left as it is.
+
+        The audit event is part of the same transaction. If the decision supersedes another one,
+        that one is closed in it too, so there is no moment in which an answer to the old target
+        is still accepted.
+        """
+        try:
+            async with self.sessions.begin() as session:
+                if await session.get(DecisionRow, decision.decision_id) is not None:
+                    return False
+                if decision.supersedes is not None:
+                    await self._supersede(session, decision)
+                session.add(
+                    DecisionRow(decision_id=decision.decision_id, **self._decision_values(decision))
+                )
+                classification = decision.classification
+                session.add(
+                    self._event(
+                        "decision.opened",
+                        project_id=decision.project_id,
+                        task_id=decision.task_id,
+                        payload={
+                            "decision_id": decision.decision_id,
+                            "authority": decision.authority.value,
+                            "defer_allowed": bool(classification and classification.defer_allowed),
+                        },
+                        idempotency_key=f"decision.opened:{decision.decision_id}",
+                    )
+                )
+        except (IntegrityError, DecisionConflict) as exc:
+            # The same request may have been faster: then it created this id and closed the old
+            # decision. Otherwise the old decision was closed or answered by something else.
+            if await self.get_decision(decision.decision_id) is not None:
+                return False
+            if isinstance(exc, DecisionConflict):
+                raise
+            raise DecisionConflict("the superseded decision has just changed") from None
+        return True
+
+    async def _supersede(self, session: AsyncSession, decision: DecisionRecord) -> None:
+        row = await session.get(DecisionRow, decision.supersedes, with_for_update=True)
+        if row is None or row.project_id != decision.project_id:
+            raise DecisionConflict("the superseded decision does not exist in this project")
+        old = await self._load_decision(session, row.payload)
+        if not old.task_id or old.task_id != decision.task_id:
+            raise DecisionConflict("a decision can only be superseded by one of the same task")
+        if old.status is not DecisionStatus.OPEN:
+            raise DecisionConflict("only an open decision can be superseded")
+        if decision.authority.value < old.authority.value:
+            # Otherwise a question for the owner could be replaced by one that needs no owner.
+            raise DecisionConflict("a decision cannot be superseded by one of lower authority")
+        session.add(
+            self._event(
+                "decision.superseded",
+                project_id=old.project_id,
+                task_id=old.task_id,
+                payload={"decision_id": old.decision_id, "superseded_by": decision.decision_id},
+                idempotency_key=self._transition_key(old),
+            )
+        )
+        closed = old.model_copy(
+            update={"status": DecisionStatus.SUPERSEDED, "superseded_by": decision.decision_id}
+        )
+        self._write_decision(row, closed)
+
+    async def answer_decision(
+        self, decision_id: str, apply: Callable[[DecisionRecord], DecisionTransition]
+    ) -> DecisionTransition:
+        """Check and record one owner answer, with its audit event, in one transaction.
+
+        ``apply`` sees the current record and raises if the answer is not acceptable. The row
+        lock makes concurrent answers wait on PostgreSQL. The unique event key is the second
+        guard: only one change can follow a given state, also where row locks do not exist.
+        """
+        try:
+            async with self.sessions.begin() as session:
+                row = await session.get(DecisionRow, decision_id, with_for_update=True)
+                if row is None:
+                    raise KeyError("decision not found")
+                record = await self._load_decision(session, row.payload)
+                transition = apply(record)
+                answer = transition.record.answers[-1]
+                session.add(
+                    self._event(
+                        "decision.owner_action",
+                        project_id=record.project_id,
+                        task_id=record.task_id,
+                        payload={
+                            "decision_id": decision_id,
+                            **answer.model_dump(mode="json"),
+                            "disposition": transition.disposition.value,
+                            "resume_task": transition.resume_task,
+                            "keep_blocked": transition.keep_blocked,
+                        },
+                        idempotency_key=self._transition_key(record),
+                    )
+                )
+                self._write_decision(row, transition.record)
+        except IntegrityError:
+            raise DecisionConflict("the decision has just changed") from None
+        return transition
+
+    @staticmethod
+    def _transition_key(record: DecisionRecord) -> str:
+        return f"decision.transition:{record.decision_id}:{len(record.answers)}"
+
+    @staticmethod
+    def _decision_values(decision: DecisionRecord) -> dict[str, object]:
+        return {
+            "project_id": decision.project_id,
+            "task_id": decision.task_id,
+            "authority": decision.authority.value,
+            "status": decision.status.value,
+            "payload": decision.model_dump(mode="json"),
+            "created_at": decision.created_at,
+            "resolved_at": decision.resolved_at,
+        }
+
+    def _write_decision(self, row: DecisionRow, decision: DecisionRecord) -> None:
+        # Fields of a newer version stay, so that going back one version loses nothing.
+        unknown = {
+            key: value for key, value in row.payload.items() if key not in type(decision).model_fields
+        }
+        values = self._decision_values(decision)
+        values["payload"] = unknown | decision.model_dump(mode="json")
+        for key, value in values.items():
+            setattr(row, key, value)
+
+    async def _load_decision(
+        self, session: AsyncSession, payload: dict[str, object]
+    ) -> DecisionRecord:
+        """The record, with its answers even if an older controller has dropped them.
+
+        Versions before ADR-0014 write a record without ``answers``. The audit events still hold
+        them, under one key for each state of the record.
+        """
+        record = DecisionRecord.model_validate(payload)
+        if "answers" in payload:
+            return record
+        while True:
+            event = await session.scalar(
+                select(EventRow).where(EventRow.idempotency_key == self._transition_key(record))
+            )
+            if event is None or event.event_type != "decision.owner_action":
+                return record
+            answer = OwnerAnswer.model_validate(event.payload)
+            record = record.model_copy(update={"answers": [*record.answers, answer]})
 
     async def get_decision(self, decision_id: str) -> DecisionRecord | None:
         async with self.sessions() as session:
             row = await session.get(DecisionRow, decision_id)
-            return DecisionRecord.model_validate(row.payload) if row else None
+            return await self._load_decision(session, row.payload) if row else None
 
     async def record_capability_score(self, score: CapabilityScoreRecord) -> None:
         async with self.sessions.begin() as session:

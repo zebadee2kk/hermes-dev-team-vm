@@ -6,21 +6,26 @@ import binascii
 import hashlib
 import hmac
 import json
+import logging
 import os
+import re
 import stat
 import threading
 import time
 from datetime import datetime
 from pathlib import Path
+from urllib.parse import quote
 from zoneinfo import ZoneInfo
 
 import httpx
 import uvicorn
 from fastapi import FastAPI, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field
 
-from .assurance import DecisionRecord, DecisionStatus
+from .assurance import DECISION_ID_PATTERN, DecisionRecord, DecisionStatus
 from .models import DecisionAction
+
+_log = logging.getLogger(__name__)
 
 _CALLBACK_VERSION = "1"
 _CALLBACK_MAX_BYTES = 64
@@ -41,21 +46,12 @@ class TelegramGovernanceError(RuntimeError):
 
 
 class MobileNotificationRequest(BaseModel):
-    """Trusted control-plane statement about what may safely leave Forge for Telegram."""
+    """Asks for one message. The text is the decision's own ``mobile_summary``, never the caller's."""
 
     model_config = ConfigDict(extra="forbid", frozen=True)
 
-    decision_id: str = Field(min_length=1, max_length=128)
+    decision_id: str = Field(pattern=f"^{DECISION_ID_PATTERN}$")
     mobile_safe: bool = False
-    mobile_safe_summary: str | None = Field(default=None, max_length=600)
-
-    @model_validator(mode="after")
-    def require_summary_for_actionable_notification(self) -> MobileNotificationRequest:
-        if self.mobile_safe and not (self.mobile_safe_summary or "").strip():
-            raise ValueError("mobile_safe requires a non-empty mobile_safe_summary")
-        if not self.mobile_safe and self.mobile_safe_summary is not None:
-            raise ValueError("restricted notification must not include a mobile summary")
-        return self
 
 
 class NotificationState(BaseModel):
@@ -234,35 +230,54 @@ class TelegramBotClient:
 
 
 class ForgeGovernanceClient:
+    """Uses the owner-action key: it can read one decision and answer it, nothing else."""
+
     def __init__(
         self,
         base_url: str,
-        control_key: str,
+        owner_action_key: str,
         *,
         client: httpx.Client | None = None,
     ) -> None:
         self.base_url = base_url.rstrip("/")
-        self.control_key = control_key
+        self.owner_action_key = owner_action_key
         self.client = client or httpx.Client(timeout=15.0)
 
     def get_decision(self, decision_id: str) -> DecisionRecord | None:
         response = self._request(
             "GET",
-            f"/v1/governance/decisions/{decision_id}",
+            _decision_path(decision_id),
             allow_not_found=True,
         )
         if response.status_code == 404:
             return None
         try:
-            return DecisionRecord.model_validate(response.json())
+            decision = DecisionRecord.model_validate(response.json())
         except (ValueError, TypeError) as exc:
             raise TelegramGovernanceError("Forge decision response is invalid") from exc
+        if decision.decision_id != decision_id:
+            raise TelegramGovernanceError("Forge returned another decision")
+        return decision
 
-    def apply_action(self, decision_id: str, action: DecisionAction) -> dict[str, object]:
+    def apply_action(
+        self,
+        decision_id: str,
+        action: DecisionAction,
+        *,
+        actor: str,
+        answer_id: str,
+        answers_seen: int,
+    ) -> dict[str, object]:
         response = self._request(
             "POST",
-            f"/v1/governance/decisions/{decision_id}/owner-action",
-            json={"action": action.value},
+            f"{_decision_path(decision_id)}/owner-action",
+            json={
+                "action": action.value,
+                "actor": actor,
+                "channel": "telegram",
+                "answer_id": answer_id,
+                "answers_seen": answers_seen,
+            },
             allow_conflict=True,
         )
         if response.status_code == 409:
@@ -288,7 +303,7 @@ class ForgeGovernanceClient:
             response = self.client.request(
                 method,
                 f"{self.base_url}{path}",
-                headers={"Authorization": f"Bearer {self.control_key}"},
+                headers={"Authorization": f"Bearer {self.owner_action_key}"},
                 json=json,
             )
         except httpx.HTTPError as exc:
@@ -328,6 +343,10 @@ class TelegramGovernanceService:
         self.timezone = ZoneInfo(timezone)
         self.digest_hour = digest_hour
         self.state = state_store.load()
+        # An older version could register other names. They cannot be asked for any more.
+        self.state.notifications = {
+            name: item for name, item in self.state.notifications.items() if _is_decision_id(name)
+        }
         self._lock = threading.RLock()
 
     def initialize(self) -> None:
@@ -337,10 +356,7 @@ class TelegramGovernanceService:
         with self._lock:
             existing = self.state.notifications.get(payload.decision_id)
             if existing is not None:
-                if (
-                    existing.mobile_safe != payload.mobile_safe
-                    or existing.mobile_safe_summary != _clean_summary(payload.mobile_safe_summary)
-                ):
+                if existing.mobile_safe != payload.mobile_safe:
                     raise TelegramGovernanceError(
                         "decision already has a different mobile-notification policy"
                     )
@@ -350,9 +366,11 @@ class TelegramGovernanceService:
                 raise TelegramGovernanceError("decision does not exist")
             if decision.status is not DecisionStatus.OPEN:
                 raise TelegramGovernanceError("only open decisions can be notified")
-            summary = _clean_summary(payload.mobile_safe_summary)
+            summary = _clean_summary(decision.mobile_summary) if payload.mobile_safe else None
             if payload.mobile_safe:
-                text = self._mobile_safe_text(decision, summary or "")
+                if not summary:
+                    raise TelegramGovernanceError("the decision has no text for the phone")
+                text = self._mobile_safe_text(decision, summary)
                 reply_markup = {"inline_keyboard": self._keyboard(decision)}
             else:
                 text = self._restricted_text(decision)
@@ -371,6 +389,27 @@ class TelegramGovernanceService:
             self.state.notifications[decision.decision_id] = notification
             self.state_store.save(self.state)
             return notification
+
+    def report_replaced(self) -> None:
+        """Tell the owner, where the question was asked, that it was replaced.
+
+        A message that fails is tried again in the next round, and never stops the answers.
+        """
+        with self._lock:
+            for decision_id, item in list(self.state.notifications.items()):
+                try:
+                    decision = self.forge.get_decision(decision_id)
+                    if decision is None or decision.status is not DecisionStatus.SUPERSEDED:
+                        continue
+                    self.bot.send_message(
+                        chat_id=self.owner_chat_id, text=self._replaced_text(decision, item)
+                    )
+                except TelegramGovernanceError as exc:
+                    _log.warning("could not report a replaced question: %s", exc)
+                    continue
+                self._clear_keyboard(item.message_id)
+                self.state.notifications.pop(decision_id, None)
+                self.state_store.save(self.state)
 
     def maybe_send_daily_digest(self, now: datetime | None = None) -> None:
         current = (now or datetime.now(self.timezone)).astimezone(self.timezone)
@@ -419,6 +458,7 @@ class TelegramGovernanceService:
         self.initialize()
         while True:
             try:
+                self.report_replaced()
                 self.maybe_send_daily_digest()
                 self.poll_once(timeout=50)
             except TelegramGovernanceError:
@@ -457,29 +497,29 @@ class TelegramGovernanceService:
             return
         with self._lock:
             if callback_id in self.state.processed_callback_ids:
-                self.bot.answer_callback_query(callback_id, "Already processed")
+                self._reply(callback_id, "Already processed")
                 return
         if not isinstance(sender, dict) or sender.get("id") != self.owner_user_id:
-            self.bot.answer_callback_query(callback_id, "Not authorised")
+            self._reply(callback_id, "Not authorised")
             self._mark_callback_processed(callback_id)
             return
         if not isinstance(message, dict) or not isinstance(message.get("chat"), dict):
-            self.bot.answer_callback_query(callback_id, "Invalid message context")
+            self._reply(callback_id, "Invalid message context")
             self._mark_callback_processed(callback_id)
             return
         chat = message["chat"]
         if chat.get("id") != self.owner_chat_id or chat.get("type") != "private":
-            self.bot.answer_callback_query(callback_id, "Not authorised")
+            self._reply(callback_id, "Not authorised")
             self._mark_callback_processed(callback_id)
             return
         if not isinstance(data, str):
-            self.bot.answer_callback_query(callback_id, "Invalid action")
+            self._reply(callback_id, "Invalid action")
             self._mark_callback_processed(callback_id)
             return
         try:
             key, action = self.codec.decode(data)
         except TelegramGovernanceError:
-            self.bot.answer_callback_query(callback_id, "Invalid or expired action")
+            self._reply(callback_id, "Invalid or expired action")
             self._mark_callback_processed(callback_id)
             return
         with self._lock:
@@ -489,28 +529,47 @@ class TelegramGovernanceService:
                 if self.codec.decision_key(item.decision_id) == key
             ]
         if len(matches) != 1:
-            self.bot.answer_callback_query(callback_id, "Decision is no longer available")
+            self._reply(callback_id, "Decision is no longer available")
             self._mark_callback_processed(callback_id)
             return
         notification = matches[0]
         if not notification.mobile_safe:
-            self.bot.answer_callback_query(callback_id, "This decision cannot be actioned in Telegram")
+            self._reply(callback_id, "This decision cannot be actioned in Telegram")
             self._mark_callback_processed(callback_id)
             return
         decision = self.forge.get_decision(notification.decision_id)
         if decision is None or decision.status is not DecisionStatus.OPEN:
-            self.bot.answer_callback_query(callback_id, "Decision is no longer open")
+            replaced = decision is not None and decision.status is DecisionStatus.SUPERSEDED
+            self._reply(
+                callback_id,
+                "This question was replaced" if replaced else "Decision is no longer open",
+            )
+            self._mark_callback_processed(callback_id)
+            return
+        if _clean_summary(decision.mobile_summary) != notification.mobile_safe_summary:
+            # For example a message from an older version, whose text came from the caller.
+            self._reply(callback_id, "This message is out of date. Ask for a new one")
             self._mark_callback_processed(callback_id)
             return
         if action is DecisionAction.DEFER and (
             decision.classification is None or not decision.classification.defer_allowed
         ):
-            self.bot.answer_callback_query(callback_id, "DEFER is not allowed for this gate")
+            self._reply(callback_id, "DEFER is not allowed for this gate")
             self._mark_callback_processed(callback_id)
             return
-        result = self.forge.apply_action(decision.decision_id, action)
+        result = self.forge.apply_action(
+            decision.decision_id,
+            action,
+            actor=f"telegram-user:{self.owner_user_id}",
+            answer_id=f"telegram:{callback_id}",
+            answers_seen=len(decision.answers),
+        )
+        closed = action in {DecisionAction.YES, DecisionAction.NO}
         if result.get("already_handled") is True:
-            self.bot.answer_callback_query(callback_id, "Already handled")
+            # Refused as a repeat or because the decision changed. It can still be open.
+            latest = self.forge.get_decision(decision.decision_id)
+            closed = latest is None or latest.status is not DecisionStatus.OPEN
+            self._reply(callback_id, "Already handled")
         else:
             status_text = {
                 DecisionAction.YES: "Approved",
@@ -518,12 +577,29 @@ class TelegramGovernanceService:
                 DecisionAction.DEFER: "Deferred",
                 DecisionAction.MORE_INFO: "More information requested",
             }[action]
-            self.bot.answer_callback_query(callback_id, status_text)
-        if action in {DecisionAction.YES, DecisionAction.NO} or result.get("already_handled") is True:
+            self._reply(callback_id, status_text)
+        if closed:
             message_id = message.get("message_id")
             if isinstance(message_id, int):
-                self.bot.clear_keyboard(chat_id=self.owner_chat_id, message_id=message_id)
+                self._clear_keyboard(message_id)
         self._mark_callback_processed(callback_id)
+
+    def _reply(self, callback_id: str, text: str) -> None:
+        """Tell the owner the result, if Telegram still accepts it.
+
+        Telegram refuses a reply to an old button press, for example after Forge was down. The
+        answer is recorded by then, so a failure here must not stop the next update.
+        """
+        try:
+            self.bot.answer_callback_query(callback_id, text)
+        except TelegramGovernanceError as exc:
+            _log.warning("could not confirm a button press: %s", exc)
+
+    def _clear_keyboard(self, message_id: int) -> None:
+        try:
+            self.bot.clear_keyboard(chat_id=self.owner_chat_id, message_id=message_id)
+        except TelegramGovernanceError as exc:
+            _log.warning("could not remove the buttons: %s", exc)
 
     def _mark_callback_processed(self, callback_id: str) -> None:
         with self._lock:
@@ -531,10 +607,13 @@ class TelegramGovernanceService:
             self.state.processed_callback_ids = values[-_MAX_PROCESSED_CALLBACKS:]
 
     def _open_notifications_and_prune(self) -> list[NotificationState]:
+        self.report_replaced()
         open_items: list[NotificationState] = []
         changed = False
         for decision_id, item in list(self.state.notifications.items()):
             decision = self.forge.get_decision(decision_id)
+            if decision is not None and decision.status is DecisionStatus.SUPERSEDED:
+                continue  # not reported yet, see report_replaced
             if decision is None or decision.status is not DecisionStatus.OPEN:
                 self.state.notifications.pop(decision_id, None)
                 changed = True
@@ -547,6 +626,15 @@ class TelegramGovernanceService:
     def _mobile_safe_text(self, decision: DecisionRecord, summary: str) -> str:
         key = self.codec.decision_key(decision.decision_id)[:8]
         return f"Forge gate · {decision.authority.value} · {key}\n{summary}\n\nChoose one:"
+
+    def _replaced_text(self, decision: DecisionRecord, item: NotificationState) -> str:
+        key = self.codec.decision_key(decision.decision_id)[:8]
+        lines = [f"Forge gate · {decision.authority.value} · {key} was replaced"]
+        if item.mobile_safe_summary:
+            lines.append(item.mobile_safe_summary)
+        if decision.superseded_by:
+            lines.append(f"New gate: {self.codec.decision_key(decision.superseded_by)[:8]}")
+        return "\n".join([*lines, "The old question needs no answer and was not answered."])
 
     def _restricted_text(self, decision: DecisionRecord) -> str:
         key = self.codec.decision_key(decision.decision_id)[:8]
@@ -598,7 +686,7 @@ def build_production_service() -> tuple[TelegramGovernanceService, str, Path]:
         raise RuntimeError("CREDENTIALS_DIRECTORY is required; use systemd LoadCredential")
     credentials = Path(credentials_dir)
     token = _read_secret(credentials / "telegram-bot-token", min_length=20)
-    control_key = _read_secret(credentials / "forge-control-key", min_length=32)
+    owner_action_key = _read_secret(credentials / "forge-owner-action-key", min_length=32)
     callback_key = _read_hex_secret(credentials / "telegram-callback-hmac-key", min_bytes=32)
     notify_key = _read_secret(credentials / "telegram-notify-api-key", min_length=32)
     owner_chat_id = int(_required_env("FORGE_TELEGRAM_OWNER_CHAT_ID"))
@@ -614,7 +702,7 @@ def build_production_service() -> tuple[TelegramGovernanceService, str, Path]:
     base_url = os.environ.get("FORGE_TELEGRAM_GOVERNANCE_URL", "http://127.0.0.1:8080")
     service = TelegramGovernanceService(
         bot=TelegramBotClient(token),
-        forge=ForgeGovernanceClient(base_url, control_key),
+        forge=ForgeGovernanceClient(base_url, owner_action_key),
         state_store=TelegramStateStore(state_file),
         codec=CallbackCodec(
             callback_key,
@@ -634,6 +722,7 @@ def main(argv: list[str] | None = None) -> int:
     service, notify_key, socket_path = build_production_service()
     service.initialize()
     if args.once:
+        service.report_replaced()
         service.maybe_send_daily_digest()
         service.poll_once(timeout=0)
         return 0
@@ -692,6 +781,16 @@ def _validate_secret(path: Path) -> None:
         raise RuntimeError(f"systemd credential has an unexpected owner: {path.name}")
     if info.st_mode & 0o077:
         raise RuntimeError(f"systemd credential must not be group/world accessible: {path.name}")
+
+
+def _is_decision_id(value: str) -> bool:
+    return re.fullmatch(DECISION_ID_PATTERN, value) is not None
+
+
+def _decision_path(decision_id: str) -> str:
+    if not _is_decision_id(decision_id):
+        raise TelegramGovernanceError("invalid decision id")
+    return f"/v1/governance/decisions/{quote(decision_id, safe='')}"
 
 
 def _clean_summary(value: str | None) -> str | None:

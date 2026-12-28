@@ -10,6 +10,7 @@ from hmac import compare_digest
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, Field
 
+from .assurance import DecisionStatus
 from .assurance_token import (
     MAX_TTL_MINUTES,
     AssuranceScope,
@@ -32,6 +33,7 @@ from .model_gateway import (
 )
 from .models import (
     Availability,
+    DecisionAction,
     DecisionClassification,
     DecisionRequest,
     ModelCandidate,
@@ -258,6 +260,9 @@ def create_app(
                     status_code=403, detail="executor does not match the task credential"
                 )
             anchor = anchor.model_copy(update={"executor": scope.subject_id})
+        if anchor.type.strip().upper() == "OWNER_DECISION":
+            _authorize_control(request)
+            await _require_recorded_answer(repository(request), anchor)
         try:
             await repository(request).record_anchor(anchor, holder=scope)
         except StaleLease as exc:
@@ -337,6 +342,42 @@ def _authorize_token_issue(request: Request) -> None:
     if issue and compare_digest(_bearer(request).encode(), issue.encode()):
         return
     _authorize_control(request)
+
+
+async def _require_recorded_answer(repository: AssuranceRepository, anchor: RealityAnchor) -> None:
+    """Evidence of an owner decision must match a final answer that Forge itself has recorded.
+
+    It counts only for the task, the commit and the capsule revision that the owner was asked about.
+    """
+    prefix = "forge-decision:"
+    record = None
+    if anchor.claim_ref.startswith(prefix):
+        record = await repository.get_decision(anchor.claim_ref[len(prefix) :])
+    if record is None or (record.project_id, record.task_id) != (anchor.project_id, anchor.task_id):
+        raise HTTPException(status_code=409, detail="no owner decision for this project and task")
+    # The last answer too: an older controller could change owner_action without the owner key.
+    if (
+        record.status is not DecisionStatus.RESOLVED
+        or record.owner_action not in (DecisionAction.YES, DecisionAction.NO)
+        or not record.answers
+        or record.answers[-1].action is not record.owner_action
+    ):
+        raise HTTPException(status_code=409, detail="the owner has not given a final answer")
+    if anchor.result.get("passed") is not (record.owner_action is DecisionAction.YES):
+        raise HTTPException(status_code=409, detail="the evidence differs from the owner's answer")
+    revision = anchor.workspace_revision
+    if not revision or not any(ref.endswith(f"@{revision}") for ref in record.blocked_refs):
+        raise HTTPException(status_code=409, detail="the owner's answer is for another revision")
+    stated = anchor.result.get("capsule_revision")
+    capsule = await repository.latest_capsule(anchor.task_id)
+    if (
+        record.capsule_revision is None
+        or type(stated) is not int
+        or stated != record.capsule_revision
+        or capsule is None
+        or (capsule.project_id, capsule.revision) != (record.project_id, record.capsule_revision)
+    ):
+        raise HTTPException(status_code=409, detail="the task changed, or the answer names no revision")
 
 
 def _authorize_assurance_write(

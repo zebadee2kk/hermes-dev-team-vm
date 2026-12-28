@@ -4,10 +4,19 @@ from forge_controller.api import create_app
 
 CONTROL_KEY = "c" * 32
 HEADERS = {"Authorization": f"Bearer {CONTROL_KEY}"}
+OWNER_KEY = "o" * 32
+OWNER_HEADERS = {"Authorization": f"Bearer {OWNER_KEY}"}
+ORIGIN = {
+    "actor": "telegram-user:1",
+    "channel": "telegram",
+    "answer_id": "telegram:1",
+    "answers_seen": 0,
+}
 
 
 def _app(tmp_path, monkeypatch):
     monkeypatch.setenv("FORGE_CONTROL_KEY", CONTROL_KEY)
+    monkeypatch.setenv("FORGE_OWNER_ACTION_KEY", OWNER_KEY)
     url = f"sqlite+aiosqlite:///{tmp_path / 'governance.db'}"
     return create_app(database_url=url, auto_create_schema=True)
 
@@ -151,15 +160,15 @@ def test_decision_classification_is_persisted_and_owner_action_uses_stored_polic
 
         defer = client.post(
             "/v1/governance/decisions/D1/owner-action",
-            headers=HEADERS,
-            json={"action": "DEFER"},
+            headers=OWNER_HEADERS,
+            json={"action": "DEFER", **ORIGIN},
         )
         assert defer.status_code == 409
 
         approved = client.post(
             "/v1/governance/decisions/D1/owner-action",
-            headers=HEADERS,
-            json={"action": "YES", "evidence_refs": ["anchor:release-review"]},
+            headers=OWNER_HEADERS,
+            json={"action": "YES", **ORIGIN, "evidence_refs": ["anchor:release-review"]},
         )
         assert approved.status_code == 200
         transition = approved.json()

@@ -44,7 +44,7 @@ def _start(tmp_path):
 def test_every_key_in_the_example_files_is_covered():
     assert {name for _, name, _ in EXAMPLES} == {
         "FORGE_GATEWAY_KEY", "FORGE_CONTROL_KEY", "FORGE_ASSURANCE_SIGNING_KEY",
-        "FORGE_ASSURANCE_ISSUE_KEY", "FORGE_SANDBOX_BROKER_KEY",
+        "FORGE_ASSURANCE_ISSUE_KEY", "FORGE_SANDBOX_BROKER_KEY", "FORGE_OWNER_ACTION_KEY",
     }
 
 

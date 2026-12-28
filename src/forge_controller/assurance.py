@@ -45,10 +45,26 @@ class SemanticEdge(BaseModel):
     metadata: dict[str, object] = Field(default_factory=dict)
 
 
+# A decision id is part of an address and of what the owner is asked, so it is a plain name.
+DECISION_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
+
+
 class DecisionStatus(StrEnum):
     OPEN = "OPEN"
     RESOLVED = "RESOLVED"
     SUPERSEDED = "SUPERSEDED"
+
+
+class OwnerAnswer(BaseModel):
+    """One answer of the owner, as recorded by Forge. Never changed afterwards."""
+
+    # Unique for one press of a button, so that a repeated delivery is recognised.
+    answer_id: str
+    action: DecisionAction
+    # Whom the channel authenticated, for example "telegram-user:123".
+    actor: str
+    channel: str
+    answered_at: datetime
 
 
 class DecisionRecord(BaseModel):
@@ -66,6 +82,17 @@ class DecisionRecord(BaseModel):
     created_at: datetime = Field(default_factory=lambda: datetime.now(UTC))
     resolved_at: datetime | None = None
     supersedes: str | None = None
+    # The decision that replaced this one. The owner is told in the channel that asked.
+    superseded_by: str | None = None
+    # The capsule revision that the question is about. Without it, the answer is no evidence.
+    capsule_revision: int | None = None
+    # The only text that may leave Forge for the owner's phone. None keeps the question here.
+    mobile_summary: str | None = None
+    # Empty in records from before the owner credential, also when they have an owner_action.
+    answers: list[OwnerAnswer] = Field(default_factory=list)
+    # The evidence at creation. Answers can add to evidence_refs, so a repeated creation request
+    # is compared with this. None in records that an older controller has written.
+    opening_evidence_refs: list[str] | None = None
 
 
 class CapabilityScoreRecord(BaseModel):

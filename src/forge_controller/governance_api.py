@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import os
+import re
 from hmac import compare_digest
+from typing import Literal, Self
 
 from fastapi import APIRouter, HTTPException, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .assurance import DecisionRecord, DecisionStatus
+from .assurance import DECISION_ID_PATTERN, DecisionRecord, DecisionStatus
 from .contracts import TrustEnvelope
 from .decision import classify_decision
 from .governance import (
@@ -20,8 +22,12 @@ from .governance import (
 )
 from .governance_store import GovernanceDenialStore
 from .models import DecisionAction, DecisionClassification, DecisionRequest, Sensitivity
-from .repository import AssuranceRepository
+from .repository import AssuranceRepository, DecisionConflict
 from .trust_gateway import SourceDescriptor, TrustGateway, TrustGatewayError
+
+# Held only by the service that authenticates the owner. See ADR-0014.
+OWNER_ACTION_KEY = "FORGE_OWNER_ACTION_KEY"
+_MIN_KEY_LENGTH = 32
 
 router = APIRouter(prefix="/v1/governance", tags=["governance"])
 
@@ -61,6 +67,21 @@ class DecisionCreateRequest(BaseModel):
     why_now: str
     yes_effect: str
     no_effect: str
+    # An open decision of the same task about an older target. It is closed in the same step.
+    supersedes: str | None = Field(default=None, max_length=128)
+    capsule_revision: int | None = Field(default=None, ge=1)
+    # What the owner reads on the phone. Only the control plane can state that it is safe there.
+    mobile_summary: str | None = Field(default=None, max_length=600)
+
+    @model_validator(mode="after")
+    def check_names(self) -> Self:
+        if not re.fullmatch(DECISION_ID_PATTERN, self.decision.id):
+            raise ValueError("decision id may hold only letters, digits, '.', '_', ':' and '-'")
+        if self.capsule_revision is not None and not self.task_id:
+            raise ValueError("capsule_revision requires task_id")
+        if self.mobile_summary is not None and not self.mobile_summary.strip():
+            raise ValueError("mobile_summary must not be empty")
+        return self
 
 
 class DecisionCreateResponse(BaseModel):
@@ -75,6 +96,10 @@ class OwnerActionRequest(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     action: DecisionAction
+    actor: str = Field(min_length=1, max_length=128)
+    channel: Literal["telegram"]
+    answer_id: str = Field(min_length=1, max_length=255)
+    answers_seen: int = Field(ge=0)
     evidence_refs: list[str] = Field(default_factory=list, max_length=64)
 
 
@@ -100,15 +125,53 @@ def _repository(request: Request) -> AssuranceRepository:
     return request.app.state.repository
 
 
+def _bearer(request: Request) -> str:
+    authorization = request.headers.get("authorization", "")
+    prefix = "Bearer "
+    return authorization[len(prefix) :] if authorization.startswith(prefix) else ""
+
+
+def _matches(supplied: str, expected: str | None) -> bool:
+    return bool(supplied and expected) and compare_digest(supplied.encode(), expected.encode())
+
+
 def _authorize_control(request: Request) -> None:
     expected = os.environ.get("FORGE_CONTROL_KEY")
     if not expected:
         raise HTTPException(status_code=503, detail="Forge control credential is not configured")
-    authorization = request.headers.get("authorization", "")
-    prefix = "Bearer "
-    supplied = authorization[len(prefix) :] if authorization.startswith(prefix) else ""
-    if not supplied or not compare_digest(supplied, expected):
+    if not _matches(_bearer(request), expected):
         raise HTTPException(status_code=401, detail="invalid Forge control credential")
+
+
+def _separate_key(name: str) -> str | None:
+    """The key, or None if it is absent, short, or also the value of another Forge key.
+
+    A key that is a copy of the control key would give every holder of that key its rights.
+    """
+    value = os.environ.get(name, "")
+    shared = any(
+        other != name and other.startswith("FORGE_") and other.endswith("_KEY") and held == value
+        for other, held in os.environ.items()
+    )
+    return None if shared or len(value) < _MIN_KEY_LENGTH else value
+
+
+def _authorize_owner_action(request: Request) -> None:
+    """Only the owner channel may record an answer. The control key is refused here."""
+    expected = _separate_key(OWNER_ACTION_KEY)
+    if expected is None:
+        raise HTTPException(
+            status_code=503, detail="Forge owner-action credential is not configured"
+        )
+    if not _matches(_bearer(request), expected):
+        raise HTTPException(status_code=401, detail="invalid Forge owner-action credential")
+
+
+def _authorize_decision_read(request: Request) -> None:
+    """One decision: for the control plane, and for the owner channel that must show it."""
+    if _matches(_bearer(request), _separate_key(OWNER_ACTION_KEY)):
+        return
+    _authorize_control(request)
 
 
 @router.post("/trust/ingest", response_model=TrustEnvelope)
@@ -167,29 +230,25 @@ async def decision_create(
         classification=classification,
         evidence_refs=list(dict.fromkeys(payload.evidence_refs)),
         blocked_refs=list(dict.fromkeys(payload.blocked_refs)),
+        supersedes=payload.supersedes,
+        capsule_revision=payload.capsule_revision,
+        mobile_summary=payload.mobile_summary,
+        opening_evidence_refs=list(dict.fromkeys(payload.evidence_refs)),
     )
     repository = _repository(request)
-    existing = await repository.get_decision(proposed.decision_id)
-    if existing is not None:
+    try:
+        created = await repository.create_decision(proposed)
+    except DecisionConflict as exc:
+        raise HTTPException(status_code=409, detail=str(exc)) from exc
+    record = proposed
+    if not created:
+        existing = await repository.get_decision(proposed.decision_id)
+        assert existing is not None  # decisions are never deleted
         if existing.status is not DecisionStatus.OPEN:
             raise HTTPException(status_code=409, detail="decision id already resolved or superseded")
         if not _same_decision_intent(existing, proposed):
             raise HTTPException(status_code=409, detail="decision id already exists with different content")
         record = existing
-    else:
-        record = proposed
-        await repository.save_decision(record)
-    await repository.append_event(
-        "decision.opened",
-        project_id=record.project_id,
-        task_id=record.task_id,
-        payload={
-            "decision_id": record.decision_id,
-            "authority": record.authority.value,
-            "defer_allowed": classification.defer_allowed,
-        },
-        idempotency_key=f"decision.opened:{record.decision_id}",
-    )
     prompt = build_decision_prompt(
         record,
         classification,
@@ -202,7 +261,7 @@ async def decision_create(
 
 @router.get("/decisions/{decision_id}", response_model=DecisionRecord)
 async def decision_get(decision_id: str, request: Request) -> DecisionRecord:
-    _authorize_control(request)
+    _authorize_decision_read(request)
     record = await _repository(request).get_decision(decision_id)
     if record is None:
         raise HTTPException(status_code=404, detail="decision not found")
@@ -215,36 +274,28 @@ async def decision_owner_action(
     payload: OwnerActionRequest,
     request: Request,
 ) -> DecisionTransition:
-    _authorize_control(request)
-    repository = _repository(request)
-    record = await repository.get_decision(decision_id)
-    if record is None:
-        raise HTTPException(status_code=404, detail="decision not found")
-    if record.classification is None:
-        raise HTTPException(status_code=409, detail="decision lacks persisted classification context")
-    try:
-        transition = apply_owner_action(
+    _authorize_owner_action(request)
+
+    def apply(record: DecisionRecord) -> DecisionTransition:
+        if record.classification is None:
+            raise GovernanceError("decision lacks persisted classification context")
+        return apply_owner_action(
             record,
             record.classification,
             payload.action,
+            answer_id=payload.answer_id,
+            actor=payload.actor,
+            channel=payload.channel,
+            answers_seen=payload.answers_seen,
             evidence_refs=payload.evidence_refs,
         )
-    except GovernanceError as exc:
+
+    try:
+        return await _repository(request).answer_decision(decision_id, apply)
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="decision not found") from exc
+    except (GovernanceError, DecisionConflict) as exc:
         raise HTTPException(status_code=409, detail=str(exc)) from exc
-    await repository.save_decision(transition.record)
-    await repository.append_event(
-        "decision.owner_action",
-        project_id=record.project_id,
-        task_id=record.task_id,
-        payload={
-            "decision_id": decision_id,
-            "action": payload.action.value,
-            "disposition": transition.disposition.value,
-            "resume_task": transition.resume_task,
-            "keep_blocked": transition.keep_blocked,
-        },
-    )
-    return transition
 
 
 @router.post("/denials", response_model=DenialOutcome)
@@ -323,7 +374,20 @@ def _same_decision_intent(first: DecisionRecord, second: DecisionRecord) -> bool
         "recommendation",
         "authority",
         "classification",
-        "evidence_refs",
         "blocked_refs",
+        "supersedes",
+        "capsule_revision",
+        "mobile_summary",
     )
-    return all(getattr(first, field) == getattr(second, field) for field in fields)
+    return _opening_evidence(first, second) == second.evidence_refs and all(
+        getattr(first, field) == getattr(second, field) for field in fields
+    )
+
+
+def _opening_evidence(stored: DecisionRecord, proposed: DecisionRecord) -> list[str]:
+    if stored.opening_evidence_refs is not None:
+        return stored.opening_evidence_refs
+    if stored.owner_action is None:
+        return stored.evidence_refs
+    # An older record that was answered: answers only add at the end.
+    return stored.evidence_refs[: len(proposed.evidence_refs)]

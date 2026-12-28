@@ -20,6 +20,8 @@ Hermes Kanban owns blocking/unblocking lifecycle. Forge calculates risk, creates
 - **DEFER:** keep dependent work blocked; continue every independent branch.
 - **MORE INFO:** spawn concise evidence-gathering/explainer work, update evidence, then re-present the same decision.
 
+Only the channel that authenticates the owner can record one of these actions. It has its own credential, and each answer is kept with actor, channel and time ([ADR-0014](adr/0014-owner-answer-credential.md)).
+
 ## Deny-and-continue
 
 A policy denial to an agent is not normally an owner interruption. Return a structured denial plus allowed alternatives and let the agent adapt. Escalate only when no safe route exists, a material branch is blocked, or repeated denials indicate the worker is unable/unwilling to comply.
