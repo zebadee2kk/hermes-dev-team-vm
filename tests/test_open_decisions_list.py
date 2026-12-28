@@ -206,9 +206,9 @@ def test_the_realm_is_shown_and_checked(client) -> None:
 
 
 def test_a_replaced_question_leaves_the_list_and_the_new_one_names_it(client) -> None:
-    _create(client, "D1")
+    _create(client, "D1", extra={"task_id": "T1"})
     _answer(client, "D1", "DEFER")
-    _create(client, "D2", extra={"supersedes": "D1"})
+    _create(client, "D2", extra={"supersedes": "D1", "task_id": "T1"})
     result = _list(client)
     assert result["total_open"] == 1
     (item,) = result["decisions"]
@@ -289,7 +289,7 @@ def test_page_and_total_describe_the_same_moment_on_postgresql() -> None:
             nonlocal previous
             for number in range(120):
                 record = DecisionRecord(
-                    decision_id=f"moment-{uuid4()}", project_id="P1", question="q",
+                    decision_id=f"moment-{uuid4()}", project_id="P1", task_id="T", question="q",
                     recommendation="r", authority=AuthorityLevel.L2,
                     supersedes=previous if number % 2 else None,
                 )

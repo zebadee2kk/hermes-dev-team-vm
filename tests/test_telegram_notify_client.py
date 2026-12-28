@@ -29,17 +29,9 @@ def test_notification_client_sends_only_typed_mobile_payload_and_transport_auth(
             client=http,
         )
         result = client.notify(
-            MobileNotificationRequest(
-                decision_id="D1",
-                mobile_safe=True,
-                mobile_safe_summary="Safe summary",
-            )
+            MobileNotificationRequest(decision_id="D1", mobile_safe=True)
         )
 
     assert seen["authorization"] == "Bearer " + "k" * 32
-    assert seen["payload"] == {
-        "decision_id": "D1",
-        "mobile_safe": True,
-        "mobile_safe_summary": "Safe summary",
-    }
+    assert seen["payload"] == {"decision_id": "D1", "mobile_safe": True}
     assert result.message_id == 77

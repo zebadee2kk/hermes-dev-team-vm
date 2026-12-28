@@ -1,14 +1,15 @@
 from __future__ import annotations
 
 import os
+import re
 from datetime import datetime
 from hmac import compare_digest
-from typing import Annotated, Literal
+from typing import Annotated, Literal, Self
 
 from fastapi import APIRouter, HTTPException, Query, Request
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .assurance import DecisionRecord, DecisionStatus, Realm
+from .assurance import DECISION_ID_PATTERN, DecisionRecord, DecisionStatus, Realm
 from .contracts import TrustEnvelope
 from .decision import classify_decision
 from .governance import (
@@ -76,11 +77,24 @@ class DecisionCreateRequest(BaseModel):
     why_now: str
     yes_effect: str
     no_effect: str
-    # An open decision of the same project about an older target. It is closed in the same step.
+    # An open decision of the same task about an older target. It is closed in the same step.
     supersedes: str | None = Field(default=None, max_length=128)
     # The program that asks. Its own statement: every holder of the control key can set it.
     asked_by: str | None = Field(default=None, min_length=1, max_length=128)
     realm: Realm | None = None
+    capsule_revision: int | None = Field(default=None, ge=1)
+    # What the owner reads on the phone. Only the control plane can state that it is safe there.
+    mobile_summary: str | None = Field(default=None, max_length=600)
+
+    @model_validator(mode="after")
+    def check_names(self) -> Self:
+        if not re.fullmatch(DECISION_ID_PATTERN, self.decision.id):
+            raise ValueError("decision id may hold only letters, digits, '.', '_', ':' and '-'")
+        if self.capsule_revision is not None and not self.task_id:
+            raise ValueError("capsule_revision requires task_id")
+        if self.mobile_summary is not None and not self.mobile_summary.strip():
+            raise ValueError("mobile_summary must not be empty")
+        return self
 
 
 class DecisionCreateResponse(BaseModel):
@@ -279,6 +293,8 @@ async def decision_create(
         no_effect=payload.no_effect,
         asked_by=payload.asked_by,
         realm=payload.realm,
+        capsule_revision=payload.capsule_revision,
+        mobile_summary=payload.mobile_summary,
         opening_evidence_refs=list(dict.fromkeys(payload.evidence_refs)),
     )
     repository = _repository(request)
@@ -458,6 +474,8 @@ def _same_decision_intent(first: DecisionRecord, second: DecisionRecord) -> bool
         "classification",
         "blocked_refs",
         "supersedes",
+        "capsule_revision",
+        "mobile_summary",
     )
     return _opening_evidence(first, second) == second.evidence_refs and all(
         getattr(first, field) == getattr(second, field) for field in fields
