@@ -33,7 +33,9 @@ services:
     # A new provider needs its variable name added to this list.
     environment:
       LITELLM_MASTER_KEY: ${LITELLM_MASTER_KEY:?set LITELLM_MASTER_KEY in .env}
-      LITELLM_SALT_KEY: ${LITELLM_SALT_KEY:?set LITELLM_SALT_KEY in .env}
+      # Optional: a database first used without a salt must stay without one, or LiteLLM cannot
+      # read the credentials it stored.
+      LITELLM_SALT_KEY:
       LITELLM_DATABASE_URL: ${LITELLM_DATABASE_URL:?set LITELLM_DATABASE_URL in .env}
       OPENROUTER_API_KEY:
       GROQ_API_KEY:

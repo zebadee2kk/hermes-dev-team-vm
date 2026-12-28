@@ -76,14 +76,23 @@ Each worker gets a credential for its own task when it starts (ADR-0011). Hermes
 
 An updated controller refuses writes without a credential, and does not start while any `FORGE_*_KEY` still has its example value. Update in this order:
 
-1. Replace every `change-me` value in `.env`. Do not change `LITELLM_SALT_KEY` or the database password on a system that already holds data, unless you follow the LiteLLM and PostgreSQL steps for that: LiteLLM uses the salt to encrypt stored values.
+1. Run `python -m forge_controller.example_keys .env`. Replace every `FORGE_*_KEY` it names. For the others, see [Example passwords](#example-passwords).
 2. Update the automation that writes capsules and evidence, so that it sends a credential. The older controller accepts this.
 3. Stop giving out new tasks, and let running workers finish.
-4. Update the controller.
+4. Back up the database, run `alembic upgrade head`, then update the controller.
 5. Update the worker host and set up `forge-worker-start` as described above.
 6. Run one test task from start to finish, then give out tasks again.
 
 Do not do step 4 without step 5: workers would start, but could not record their work.
+
+### Example passwords
+
+`LITELLM_MASTER_KEY`, `LITELLM_SALT_KEY` and `POSTGRES_PASSWORD` cause a warning, not a refusal, because stored data can depend on them. The controller warns when it starts, but it does not receive the salt, so only the command in step 1 checks that one.
+
+- **New system:** replace all three before the first start.
+- **`POSTGRES_PASSWORD`:** PostgreSQL reads it only when it creates the database. On an existing system, change the password inside PostgreSQL as well, then update both database addresses.
+- **`LITELLM_SALT_KEY`:** LiteLLM uses it to encrypt the credentials it stores, so a new value makes the stored ones unreadable. If the database was first used without a salt, leave it unset. Follow LiteLLM's own instructions.
+- **`LITELLM_MASTER_KEY`:** every program that calls LiteLLM must change at the same time. If the system runs without a salt, LiteLLM encrypted its stored credentials with this key, so treat it like the salt.
 
 ## Knowledge maintenance cron
 
