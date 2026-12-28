@@ -2,13 +2,14 @@ from __future__ import annotations
 
 import os
 import re
+from datetime import datetime
 from hmac import compare_digest
-from typing import Literal, Self
+from typing import Annotated, Literal, Self
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
-from .assurance import DECISION_ID_PATTERN, DecisionRecord, DecisionStatus
+from .assurance import DECISION_ID_PATTERN, DecisionRecord, DecisionStatus, Realm
 from .contracts import TrustEnvelope
 from .decision import classify_decision
 from .governance import (
@@ -19,14 +20,23 @@ from .governance import (
     GovernanceError,
     apply_owner_action,
     build_decision_prompt,
+    owner_options,
 )
 from .governance_store import GovernanceDenialStore
-from .models import DecisionAction, DecisionClassification, DecisionRequest, Sensitivity
+from .models import (
+    AuthorityLevel,
+    DecisionAction,
+    DecisionClassification,
+    DecisionRequest,
+    Sensitivity,
+)
 from .repository import AssuranceRepository, DecisionConflict
 from .trust_gateway import SourceDescriptor, TrustGateway, TrustGatewayError
 
 # Held only by the service that authenticates the owner. See ADR-0014.
 OWNER_ACTION_KEY = "FORGE_OWNER_ACTION_KEY"
+# Held by a program that shows the owner what is open. See ADR-0015.
+DECISIONS_READ_KEY = "FORGE_DECISIONS_READ_KEY"
 _MIN_KEY_LENGTH = 32
 
 router = APIRouter(prefix="/v1/governance", tags=["governance"])
@@ -69,6 +79,9 @@ class DecisionCreateRequest(BaseModel):
     no_effect: str
     # An open decision of the same task about an older target. It is closed in the same step.
     supersedes: str | None = Field(default=None, max_length=128)
+    # The program that asks. Its own statement: every holder of the control key can set it.
+    asked_by: str | None = Field(default=None, min_length=1, max_length=128)
+    realm: Realm | None = None
     capsule_revision: int | None = Field(default=None, ge=1)
     # What the owner reads on the phone. Only the control plane can state that it is safe there.
     mobile_summary: str | None = Field(default=None, max_length=600)
@@ -90,6 +103,39 @@ class DecisionCreateResponse(BaseModel):
     record: DecisionRecord
     classification: DecisionClassification
     prompt: DecisionPrompt
+
+
+class OpenDecision(BaseModel):
+    """What a list of open decisions shows. The actor of earlier answers is left out."""
+
+    decision_id: str
+    project_id: str
+    task_id: str | None
+    authority: AuthorityLevel
+    question: str
+    recommendation: str
+    # None if the record is older than these fields.
+    why_now: str | None
+    yes_effect: str | None
+    no_effect: str | None
+    asked_by: str | None
+    realm: Realm | None
+    # The open question that this one replaced, if any.
+    supersedes: str | None
+    options: list[DecisionAction]
+    evidence_refs: list[str]
+    blocked_refs: list[str]
+    created_at: datetime
+    # DEFER or MORE_INFO if the owner has already looked at it. Older records have no time.
+    last_action: DecisionAction | None
+    last_answered_at: datetime | None
+
+
+class OpenDecisionList(BaseModel):
+    decisions: list[OpenDecision]
+    total_open: int
+    # Send this as ``after`` to get the next page. None on the last page.
+    next_after: str | None
 
 
 class OwnerActionRequest(BaseModel):
@@ -167,6 +213,17 @@ def _authorize_owner_action(request: Request) -> None:
         raise HTTPException(status_code=401, detail="invalid Forge owner-action credential")
 
 
+def _authorize_decision_list(request: Request) -> None:
+    """Only the read key. It is accepted here and nowhere else."""
+    expected = _separate_key(DECISIONS_READ_KEY)
+    if expected is None:
+        raise HTTPException(
+            status_code=503, detail="Forge decisions-read credential is not configured"
+        )
+    if not _matches(_bearer(request), expected):
+        raise HTTPException(status_code=401, detail="invalid Forge decisions-read credential")
+
+
 def _authorize_decision_read(request: Request) -> None:
     """One decision: for the control plane, and for the owner channel that must show it."""
     if _matches(_bearer(request), _separate_key(OWNER_ACTION_KEY)):
@@ -231,6 +288,11 @@ async def decision_create(
         evidence_refs=list(dict.fromkeys(payload.evidence_refs)),
         blocked_refs=list(dict.fromkeys(payload.blocked_refs)),
         supersedes=payload.supersedes,
+        why_now=payload.why_now,
+        yes_effect=payload.yes_effect,
+        no_effect=payload.no_effect,
+        asked_by=payload.asked_by,
+        realm=payload.realm,
         capsule_revision=payload.capsule_revision,
         mobile_summary=payload.mobile_summary,
         opening_evidence_refs=list(dict.fromkeys(payload.evidence_refs)),
@@ -252,11 +314,47 @@ async def decision_create(
     prompt = build_decision_prompt(
         record,
         classification,
-        why_now=payload.why_now,
-        yes_effect=payload.yes_effect,
-        no_effect=payload.no_effect,
+        # The stored texts win, so that a repeated request shows what the owner sees.
+        why_now=payload.why_now if record.why_now is None else record.why_now,
+        yes_effect=payload.yes_effect if record.yes_effect is None else record.yes_effect,
+        no_effect=payload.no_effect if record.no_effect is None else record.no_effect,
     )
     return DecisionCreateResponse(record=record, classification=classification, prompt=prompt)
+
+
+@router.get("/decisions", response_model=OpenDecisionList)
+async def decision_list(
+    request: Request,
+    limit: Annotated[int, Query(ge=1, le=200)] = 100,
+    after: Annotated[str | None, Query(max_length=128)] = None,
+) -> OpenDecisionList:
+    """Open L2 and L3 decisions, oldest first."""
+    _authorize_decision_list(request)
+    try:
+        # One more than asked for shows whether there is another page.
+        records, total = await _repository(request).list_open_owner_decisions(
+            limit=limit + 1, after=after
+        )
+    except KeyError as exc:
+        raise HTTPException(status_code=404, detail="decision in 'after' not found") from exc
+    page = records[:limit]
+    return OpenDecisionList(
+        decisions=[_open_decision(record) for record in page],
+        total_open=total,
+        next_after=page[-1].decision_id if len(records) > limit else None,
+    )
+
+
+def _open_decision(record: DecisionRecord) -> OpenDecision:
+    fields = record.model_dump(include=set(OpenDecision.model_fields))
+    # An older controller could record an action without its time. Then the time is unknown.
+    timed = bool(record.answers) and record.answers[-1].action is record.owner_action
+    return OpenDecision(
+        **fields,
+        options=owner_options(record.classification),
+        last_action=record.owner_action,
+        last_answered_at=record.answers[-1].answered_at if timed else None,
+    )
 
 
 @router.get("/decisions/{decision_id}", response_model=DecisionRecord)

@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -44,6 +45,8 @@ class SemanticEdge(BaseModel):
     target_id: str
     metadata: dict[str, object] = Field(default_factory=dict)
 
+
+Realm = Literal["home", "business", "shared"]
 
 # A decision id is part of an address and of what the owner is asked, so it is a plain name.
 DECISION_ID_PATTERN = r"[A-Za-z0-9][A-Za-z0-9._:-]{0,127}"
@@ -90,6 +93,14 @@ class DecisionRecord(BaseModel):
     mobile_summary: str | None = None
     # Empty in records from before the owner credential, also when they have an owner_action.
     answers: list[OwnerAnswer] = Field(default_factory=list)
+    # What the owner is told. None in records from before these fields.
+    why_now: str | None = None
+    yes_effect: str | None = None
+    no_effect: str | None = None
+    # As stated by the program that created the decision. Not verified.
+    asked_by: str | None = None
+    # Which side of the estate the question belongs to. None means unknown.
+    realm: Realm | None = None
     # The evidence at creation. Answers can add to evidence_refs, so a repeated creation request
     # is compared with this. None in records that an older controller has written.
     opening_evidence_refs: list[str] | None = None

@@ -4,7 +4,7 @@ from collections.abc import Callable
 from datetime import datetime
 from uuid import uuid4
 
-from sqlalchemy import select
+from sqlalchemy import func, select, true, tuple_
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
@@ -21,6 +21,7 @@ from .assurance_token import AssuranceScope
 from .contracts import InferenceDeployment, RealityAnchor, TaskCapsule, TrustEnvelope
 from .governance import DecisionTransition
 from .models import (
+    AuthorityLevel,
     Availability,
     Capability,
     ModelCandidate,
@@ -376,6 +377,50 @@ class AssuranceRepository:
                 raise
             raise DecisionConflict("the superseded decision has just changed") from None
         return True
+
+    async def list_open_owner_decisions(
+        self, *, limit: int, after: str | None = None
+    ) -> tuple[list[DecisionRecord], int]:
+        """Open decisions that need the owner, oldest first, and how many there are in all.
+
+        ``after`` is the id of the last decision of the previous page. It may be closed by now.
+        """
+        waiting = (
+            DecisionRow.status == DecisionStatus.OPEN.value,
+            DecisionRow.authority.in_([AuthorityLevel.L2.value, AuthorityLevel.L3.value]),
+        )
+        async with self.sessions() as session:
+            query = select(DecisionRow).where(*waiting)
+            if after is not None:
+                last = await session.get(DecisionRow, after)
+                if last is None:
+                    raise KeyError("decision not found")
+                query = query.where(
+                    tuple_(DecisionRow.created_at, DecisionRow.decision_id)
+                    > tuple_(last.created_at, last.decision_id)
+                )
+            page = (
+                query.order_by(DecisionRow.created_at, DecisionRow.decision_id)
+                .limit(limit)
+                .subquery()
+            )
+            total = select(func.count().label("total")).select_from(DecisionRow).where(*waiting)
+            counted = total.subquery()
+            # One statement, so the page and the total describe the same moment. The outer join
+            # keeps the total when the page is empty.
+            rows = (
+                await session.execute(
+                    select(counted.c.total, page.c.decision_id, page.c.payload)
+                    .select_from(counted.outerjoin(page, true()))
+                    .order_by(page.c.created_at, page.c.decision_id)
+                )
+            ).all()
+            records = [
+                await self._load_decision(session, row.payload)
+                for row in rows
+                if row.decision_id is not None
+            ]
+            return records, rows[0].total
 
     async def _supersede(self, session: AsyncSession, decision: DecisionRecord) -> None:
         row = await session.get(DecisionRow, decision.supersedes, with_for_update=True)

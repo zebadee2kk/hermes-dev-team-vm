@@ -75,6 +75,16 @@ class DenialOutcome(BaseModel):
     owner_interrupt_required: bool
 
 
+def owner_options(classification: DecisionClassification | None) -> list[DecisionAction]:
+    """The answers that Forge accepts. None without a stored classification."""
+    if classification is None:
+        return []
+    options = [DecisionAction.YES, DecisionAction.NO]
+    if classification.defer_allowed:
+        options.append(DecisionAction.DEFER)
+    return [*options, DecisionAction.MORE_INFO]
+
+
 def build_decision_prompt(
     record: DecisionRecord,
     classification: DecisionClassification,
@@ -85,10 +95,6 @@ def build_decision_prompt(
 ) -> DecisionPrompt:
     if record.authority != classification.authority:
         raise GovernanceError("decision record/classification authority mismatch")
-    options = [DecisionAction.YES, DecisionAction.NO]
-    if classification.defer_allowed:
-        options.append(DecisionAction.DEFER)
-    options.append(DecisionAction.MORE_INFO)
     return DecisionPrompt(
         decision_id=record.decision_id,
         project_id=record.project_id,
@@ -99,7 +105,7 @@ def build_decision_prompt(
         why_now=why_now,
         yes_effect=yes_effect,
         no_effect=no_effect,
-        options=tuple(options),
+        options=tuple(owner_options(classification)),
     )
 
 
