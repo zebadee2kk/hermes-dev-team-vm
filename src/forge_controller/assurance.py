@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Literal
 from uuid import uuid4
 
 from pydantic import BaseModel, Field
@@ -45,6 +46,9 @@ class SemanticEdge(BaseModel):
     metadata: dict[str, object] = Field(default_factory=dict)
 
 
+Realm = Literal["home", "business", "shared"]
+
+
 class DecisionStatus(StrEnum):
     OPEN = "OPEN"
     RESOLVED = "RESOLVED"
@@ -86,6 +90,11 @@ class DecisionRecord(BaseModel):
     no_effect: str | None = None
     # As stated by the program that created the decision. Not verified.
     asked_by: str | None = None
+    # Which side of the estate the question belongs to. None means unknown.
+    realm: Realm | None = None
+    # The evidence at creation. Answers can add to evidence_refs, so a repeated creation request
+    # is compared with this. None in records that an older controller has written.
+    opening_evidence_refs: list[str] | None = None
 
 
 class CapabilityScoreRecord(BaseModel):

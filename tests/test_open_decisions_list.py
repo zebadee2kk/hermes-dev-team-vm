@@ -33,7 +33,9 @@ def client(tmp_path, monkeypatch):
         yield value
 
 
-def _create(client, decision_id: str, *, asked_by: str | None = "release-bot", **scores):
+def _create(
+    client, decision_id: str, *, asked_by: str | None = "release-bot", extra=None, **scores
+):
     body = {
         "project_id": "P1",
         "decision": {
@@ -54,6 +56,7 @@ def _create(client, decision_id: str, *, asked_by: str | None = "release-bot", *
     }
     if asked_by is not None:
         body["asked_by"] = asked_by
+    body |= extra or {}
     response = client.post(URL, json=body, headers=_bearer(CONTROL))
     assert response.status_code == 200, response.text
     return body
@@ -108,6 +111,8 @@ def test_an_item_has_everything_the_owner_needs(client) -> None:
         "yes_effect": "Use it.",
         "no_effect": "Keep the old one.",
         "asked_by": "release-bot",
+        "realm": None,
+        "supersedes": None,
         "options": ["YES", "NO", "DEFER", "MORE_INFO"],
         "evidence_refs": ["anchor:1"],
         "blocked_refs": ["task:1"],
@@ -191,6 +196,45 @@ def test_a_repeated_request_does_not_change_what_the_owner_sees(client) -> None:
     assert (item["why_now"], item["asked_by"]) == ("Work waits.", "release-bot")
 
 
+def test_the_realm_is_shown_and_checked(client) -> None:
+    for realm in ("home", "business", "shared"):
+        _create(client, realm, extra={"realm": realm})
+    assert [item["realm"] for item in _list(client)["decisions"]] == ["home", "business", "shared"]
+    body = _create(client, "D1")
+    wrong = {**body, "realm": "other"}
+    assert client.post(URL, json=wrong, headers=_bearer(CONTROL)).status_code == 422
+
+
+def test_a_replaced_question_leaves_the_list_and_the_new_one_names_it(client) -> None:
+    _create(client, "D1")
+    _answer(client, "D1", "DEFER")
+    _create(client, "D2", extra={"supersedes": "D1"})
+    result = _list(client)
+    assert result["total_open"] == 1
+    (item,) = result["decisions"]
+    assert (item["decision_id"], item["supersedes"]) == ("D2", "D1")
+    assert (item["last_action"], item["last_answered_at"]) == (None, None)
+
+
+def test_answers_that_an_older_controller_dropped_are_shown(client) -> None:
+    _create(client, "D1")
+    _answer(client, "D1", "DEFER")
+    _change_payload(client, "D1", "answers", "opening_evidence_refs")
+    item = _list(client)["decisions"][0]
+    assert item["last_action"] == "DEFER" and item["last_answered_at"]
+    # The older controller has also recorded an action of its own, without a time.
+    _change_payload(client, "D1", "answers", owner_action="MORE_INFO")
+    item = _list(client)["decisions"][0]
+    assert (item["last_action"], item["last_answered_at"]) == ("MORE_INFO", None)
+
+
+def test_the_total_is_right_for_an_empty_page(client) -> None:
+    assert _list(client) == {"decisions": [], "total_open": 0, "next_after": None}
+    _create(client, "D1")
+    result = _list(client, after="D1")
+    assert (result["decisions"], result["total_open"]) == ([], 1)
+
+
 def test_who_asked_is_optional(client) -> None:
     _create(client, "D1", asked_by=None)
     assert _list(client)["decisions"][0]["asked_by"] is None
@@ -224,6 +268,47 @@ def test_paging_on_postgresql_with_equal_times() -> None:
             after = seen[-1]
         assert [item for item in seen if item in ids] == ids
         assert len(seen) == len(set(seen))
+        await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_page_and_total_describe_the_same_moment_on_postgresql() -> None:
+    url = os.environ.get("FORGE_TEST_POSTGRES_URL", "")
+    if not url:
+        pytest.skip("FORGE_TEST_POSTGRES_URL is not set")
+
+    async def scenario() -> None:
+        engine = make_engine(url)
+        repository = AssuranceRepository(make_session_factory(engine))
+        previous = None
+        stop = asyncio.Event()
+
+        async def replace_all_the_time() -> None:
+            # Every step opens one decision and closes one or none, so the total keeps moving.
+            nonlocal previous
+            for number in range(120):
+                record = DecisionRecord(
+                    decision_id=f"moment-{uuid4()}", project_id="P1", question="q",
+                    recommendation="r", authority=AuthorityLevel.L2,
+                    supersedes=previous if number % 2 else None,
+                )
+                await repository.create_decision(record)
+                previous = record.decision_id
+            stop.set()
+
+        async def read_all_the_time() -> int:
+            reads = 0
+            while not stop.is_set():
+                records, total = await repository.list_open_owner_decisions(limit=100_000)
+                assert len(records) == total
+                reads += 1
+            return reads
+
+        _, *reads = await asyncio.gather(
+            replace_all_the_time(), *(read_all_the_time() for _ in range(3))
+        )
+        assert min(reads) > 5
         await engine.dispose()
 
     asyncio.run(scenario())

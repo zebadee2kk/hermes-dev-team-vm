@@ -8,7 +8,7 @@ from typing import Annotated, Literal
 from fastapi import APIRouter, HTTPException, Query, Request
 from pydantic import BaseModel, ConfigDict, Field
 
-from .assurance import DecisionRecord, DecisionStatus
+from .assurance import DecisionRecord, DecisionStatus, Realm
 from .contracts import TrustEnvelope
 from .decision import classify_decision
 from .governance import (
@@ -80,6 +80,7 @@ class DecisionCreateRequest(BaseModel):
     supersedes: str | None = Field(default=None, max_length=128)
     # The program that asks. Its own statement: every holder of the control key can set it.
     asked_by: str | None = Field(default=None, min_length=1, max_length=128)
+    realm: Realm | None = None
 
 
 class DecisionCreateResponse(BaseModel):
@@ -104,6 +105,9 @@ class OpenDecision(BaseModel):
     yes_effect: str | None
     no_effect: str | None
     asked_by: str | None
+    realm: Realm | None
+    # The open question that this one replaced, if any.
+    supersedes: str | None
     options: list[DecisionAction]
     evidence_refs: list[str]
     blocked_refs: list[str]
@@ -274,6 +278,8 @@ async def decision_create(
         yes_effect=payload.yes_effect,
         no_effect=payload.no_effect,
         asked_by=payload.asked_by,
+        realm=payload.realm,
+        opening_evidence_refs=list(dict.fromkeys(payload.evidence_refs)),
     )
     repository = _repository(request)
     try:
@@ -289,17 +295,6 @@ async def decision_create(
         if not _same_decision_intent(existing, proposed):
             raise HTTPException(status_code=409, detail="decision id already exists with different content")
         record = existing
-    await repository.append_event(
-        "decision.opened",
-        project_id=record.project_id,
-        task_id=record.task_id,
-        payload={
-            "decision_id": record.decision_id,
-            "authority": record.authority.value,
-            "defer_allowed": classification.defer_allowed,
-        },
-        idempotency_key=f"decision.opened:{record.decision_id}",
-    )
     prompt = build_decision_prompt(
         record,
         classification,
@@ -336,11 +331,13 @@ async def decision_list(
 
 def _open_decision(record: DecisionRecord) -> OpenDecision:
     fields = record.model_dump(include=set(OpenDecision.model_fields))
+    # An older controller could record an action without its time. Then the time is unknown.
+    timed = bool(record.answers) and record.answers[-1].action is record.owner_action
     return OpenDecision(
         **fields,
         options=owner_options(record.classification),
         last_action=record.owner_action,
-        last_answered_at=record.answers[-1].answered_at if record.answers else None,
+        last_answered_at=record.answers[-1].answered_at if timed else None,
     )
 
 
@@ -459,8 +456,18 @@ def _same_decision_intent(first: DecisionRecord, second: DecisionRecord) -> bool
         "recommendation",
         "authority",
         "classification",
-        "evidence_refs",
         "blocked_refs",
         "supersedes",
     )
-    return all(getattr(first, field) == getattr(second, field) for field in fields)
+    return _opening_evidence(first, second) == second.evidence_refs and all(
+        getattr(first, field) == getattr(second, field) for field in fields
+    )
+
+
+def _opening_evidence(stored: DecisionRecord, proposed: DecisionRecord) -> list[str]:
+    if stored.opening_evidence_refs is not None:
+        return stored.opening_evidence_refs
+    if stored.owner_action is None:
+        return stored.evidence_refs
+    # An older record that was answered: answers only add at the end.
+    return stored.evidence_refs[: len(proposed.evidence_refs)]
