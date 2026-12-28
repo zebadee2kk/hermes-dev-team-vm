@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import logging
 import os
 from collections.abc import AsyncIterator
 from contextlib import asynccontextmanager
@@ -20,7 +21,7 @@ from .assurance_token import (
 )
 from .contracts import InferenceDeployment, RealityAnchor, TaskCapsule
 from .decision import classify_decision
-from .example_keys import refuse_example_keys
+from .example_keys import example_password_warnings, refuse_example_keys
 from .governance_api import _authorize_control
 from .governance_api import router as governance_router
 from .model_gateway import (
@@ -65,6 +66,9 @@ class AssuranceTokenResponse(BaseModel):
     expires_at: AwareDatetime
 
 
+_log = logging.getLogger(__name__)
+
+
 def create_app(
     *,
     database_url: str | None = None,
@@ -73,6 +77,8 @@ def create_app(
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
         refuse_example_keys(os.environ)
+        for warning in example_password_warnings(os.environ):
+            _log.warning(warning)
         url = database_url or os.environ.get("DATABASE_URL")
         if not url:
             raise RuntimeError("DATABASE_URL is required")

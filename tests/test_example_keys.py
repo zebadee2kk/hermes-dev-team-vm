@@ -9,7 +9,7 @@ from fastapi.testclient import TestClient
 
 from forge_controller.api import create_app
 from forge_controller.assurance_token import usable_key
-from forge_controller.example_keys import is_example_value
+from forge_controller.example_keys import example_password_warnings, is_example_value, main
 from forge_controller.sandbox_broker import create_broker_app
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -115,6 +115,10 @@ def test_each_container_gets_only_its_own_secrets():
     assert not services["controller"] & (provider | {"FORGE_SANDBOX_BROKER_KEY", "LITELLM_SALT_KEY"})
 
 
+def test_the_salt_is_optional_for_a_database_that_started_without_one():
+    assert _compose()["litellm"]["environment"]["LITELLM_SALT_KEY"] is None
+
+
 def test_containers_still_get_what_they_read():
     services = {name: set(s.get("environment", {})) for name, s in _compose().items()}
     example = _settings(ROOT / ".env.example")
@@ -132,3 +136,42 @@ def test_containers_still_get_what_they_read():
 def test_example_detection_does_not_catch_generated_keys():
     assert not is_example_value("9f" * 32)
     assert not is_example_value("")
+
+
+WARN_ONLY = ["LITELLM_MASTER_KEY", "LITELLM_SALT_KEY", "POSTGRES_PASSWORD"]
+
+
+@pytest.mark.parametrize("name", WARN_ONLY)
+def test_other_example_secrets_warn_but_do_not_stop_a_system(tmp_path, monkeypatch, caplog, name):
+    value = _settings(ROOT / ".env.example")[name]
+    monkeypatch.setenv(name, value)
+    assert _start(tmp_path) == 200
+    assert f"{name} still has the public example value" in caplog.text
+    assert value not in caplog.text
+
+
+@pytest.mark.parametrize("name", ["DATABASE_URL", "LITELLM_DATABASE_URL"])
+def test_an_example_password_inside_a_database_address_warns(name):
+    env = {name: _settings(ROOT / ".env.example")[name]}
+    (warning,) = example_password_warnings(env)
+    assert name in warning and "change-me" not in warning
+    assert example_password_warnings({name: "postgresql://forge:s3cret@db/forge"}) == []
+    assert example_password_warnings({name: "postgresql://[broken"}) == []
+
+
+def test_real_secrets_do_not_warn():
+    assert example_password_warnings({name: "9f" * 32 for name in WARN_ONLY}) == []
+
+
+def test_the_command_checks_a_settings_file(tmp_path, capsys):
+    assert main([str(ROOT / ".env.example")]) == 1
+    printed = capsys.readouterr().out
+    assert all(name in printed for name in [*WARN_ONLY, "FORGE_CONTROL_KEY"])
+    assert "change-me" not in printed
+
+    settings = tmp_path / "env"
+    settings.write_text("# note\nexport LITELLM_SALT_KEY='change-me-x'\nFORGE_CONTROL_KEY=ok\n")
+    assert main([str(settings)]) == 0
+    assert "WARNING: LITELLM_SALT_KEY" in capsys.readouterr().out
+    assert main([str(tmp_path / "missing")]) == 2
+    assert main([]) == 2
