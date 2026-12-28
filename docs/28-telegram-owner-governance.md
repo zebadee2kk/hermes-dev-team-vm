@@ -12,17 +12,18 @@ Official Bot API: https://core.telegram.org/bots/api
 
 A webhook adapter may be added later. If so, Telegram's `secret_token` / `X-Telegram-Bot-Api-Secret-Token` mechanism is mandatory in addition to the same owner and callback validation.
 
-## Mobile-safe summaries are a separate trusted statement
+## The phone text is a separate trusted statement
 
 A decision record is **not automatically safe to send to Telegram**.
 
 The Telegram adapter exposes a local Unix-socket notification API. A trusted control-plane caller submits only:
 
 - exact `decision_id`;
-- `mobile_safe: true/false`;
-- a maximum 600-character `mobile_safe_summary` only when `mobile_safe=true`.
+- `mobile_safe: true/false`.
 
-The adapter re-fetches the actual decision from the control-plane governance API and accepts only an open decision. The full decision question, recommendation, evidence and project context are never used to render an actionable Telegram gate.
+The text itself is the `mobile_summary` of the decision, at most 600 characters. It is written with the control key when the decision is created, and cannot be changed later. A decision without it cannot be sent with buttons. The sender of the notification cannot supply a text.
+
+The adapter re-fetches the actual decision from the control-plane governance API and accepts only an open decision with exactly the requested id. The full decision question, recommendation, evidence and project context are never used to render an actionable Telegram gate.
 
 This separation is intentional: a worker that can propose or influence a decision cannot self-label the decision content as safe for an external messaging service. The notification UDS additionally requires a separate transport credential and must not be exposed to Hands.
 
@@ -55,7 +56,7 @@ On receipt Forge validates:
 4. callback length and structure;
 5. callback HMAC;
 6. exactly one locally registered notification matching the hashed decision key;
-7. that the registered notification is mobile-safe;
+7. that the registered notification is mobile-safe, and shows the text that is stored with the decision;
 8. that the actual Forge decision still exists and is OPEN;
 9. DEFER against the persisted classification;
 10. the action through the local Forge governance API.
@@ -77,12 +78,14 @@ The state file is written atomically and mode 0600. The Telegram offset advances
 
 At the configured local hour (19:00 Europe/London in the example), the adapter sends one compact digest:
 
-- up to eight registered mobile-safe summaries;
+- the phone texts of up to eight registered mobile-safe gates;
 - restricted gates as count-only;
 - no full decision content;
 - resolved/missing decisions are pruned from local notification state.
 
 `DEFER` and `MORE INFO` keep the gate open. Their original keyboard remains usable and deferred gates reappear in the daily digest. YES/NO resolve the decision and clear the inline keyboard.
+
+When a newer decision replaces an open one, the adapter reports it once in the same chat and removes the old buttons. It checks this before each poll, so usually within a minute.
 
 ## Secrets
 
@@ -117,7 +120,7 @@ sudo systemctl enable --now forge-telegram-governance
 
 The governance channel must be the owner's private chat with the bot. Both `FORGE_TELEGRAM_OWNER_USER_ID` and `FORGE_TELEGRAM_OWNER_CHAT_ID` are checked; do not use a shared group for owner gates.
 
-The trusted Brain-side caller sends a notification to `/run/forge-telegram/notify.sock` only after it has decided what summary, if any, is safe to disclose externally. Wiring that call directly into decision creation is a deployment/integration step; it is intentionally not available to ordinary Hands.
+The trusted Brain-side caller sends a notification to `/run/forge-telegram/notify.sock` only after it has decided whether the decision may be answered there. Wiring that call directly into decision creation is a deployment/integration step; it is intentionally not available to ordinary Hands.
 
 ### Changing from the control key to the owner-action key
 
@@ -131,7 +134,7 @@ The adapter no longer uses `forge-control-key`. Change the controller and the ad
 
 If only one side is new, no answer is recorded. The adapter tries the same button press again every five seconds until both sides fit. Without the new credential file the new unit does not start.
 
-To go back, install the older controller, adapter and unit file together, and restore the file `forge-control-key`. There is no database change to undo.
+To go back, install the older controller, adapter and unit file together, and restore the file `forge-control-key`. There is no database change to undo. Update the program that asks at the same time: it must store `mobile_summary` with the decision and no longer send a text.
 
 ## Required live Reality Anchors
 

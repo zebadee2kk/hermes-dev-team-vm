@@ -24,7 +24,14 @@ from forge_controller.persistence import (
     make_session_factory,
 )
 from forge_controller.repository import AssuranceRepository, DecisionConflict
-from forge_controller.telegram_governance import ForgeGovernanceClient
+from forge_controller.telegram_governance import (
+    CallbackCodec,
+    ForgeGovernanceClient,
+    TelegramGovernanceError,
+    TelegramGovernanceService,
+    TelegramNotificationApp,
+    TelegramStateStore,
+)
 
 KEYS = {
     "FORGE_CONTROL_KEY": "c" * 32,
@@ -45,6 +52,7 @@ def _bearer(key: str) -> dict[str, str]:
 def _decision(decision_id: str = "D1", **changes) -> dict[str, object]:
     return {
         "project_id": "P1",
+        "task_id": "T1",
         "decision": {
             "id": decision_id,
             "question": f"Use {decision_id}?",
@@ -228,7 +236,7 @@ def test_a_new_target_closes_the_old_question(client) -> None:
     assert _events(client, "decision.superseded") == [{"decision_id": "D1", "superseded_by": "D2"}]
 
 
-def test_only_an_open_question_of_the_same_project_can_be_superseded(client) -> None:
+def test_only_an_open_question_of_the_same_task_can_be_superseded(client) -> None:
     control, owner = _bearer(CONTROL), _bearer(OWNER)
 
     def create(decision_id, **changes):
@@ -238,6 +246,8 @@ def test_only_an_open_question_of_the_same_project_can_be_superseded(client) -> 
     assert create("D2", supersedes="missing") == 409
     assert create("D2", supersedes="D2") == 409
     assert create("D2", supersedes="D1", project_id="P2") == 409
+    assert create("D2", supersedes="D1", task_id="T2") == 409
+    assert create("D2", supersedes="D1", task_id=None) == 409
     assert client.post(ACTION, json=_answer(), headers=owner).status_code == 200
     assert create("D2", supersedes="D1") == 409
     assert _read(client)["owner_action"] == "YES"
@@ -363,6 +373,7 @@ def test_a_replaced_question_never_looks_answered(client, earlier) -> None:
     assert old["owner_action"] == earlier
     assert len(old["answers"]) == (1 if earlier else 0)
     assert old["resolved_at"] is None
+    assert old["superseded_by"] == "D2"
     assert len(_events(client, "decision.owner_action")) == (1 if earlier else 0)
     assert _read(client, "D2")["answers"] == []
 
@@ -391,31 +402,190 @@ def _evidence(**changes) -> dict[str, object]:
         "type": "OWNER_DECISION",
         "claim_ref": "forge-decision:D2",
         "workspace_revision": SHA,
-        "result": {"passed": True},
+        "result": {"passed": True, "capsule_revision": 1},
         **changes,
     }
 
 
+def _capsule(client, revision: int, task_id: str = "T1") -> None:
+    body = {
+        "capsule_id": f"C-{task_id}", "project_id": "P1", "task_id": task_id,
+        "revision": revision, "objective": "o", "acceptance": ["a"],
+    }
+    sent = client.post("/v1/capsules", json=body, headers=_bearer(CONTROL))
+    assert sent.status_code == 200, sent.text
+
+
+def _asked(client, **changes) -> None:
+    ask = _decision("D2", blocked_refs=[f"github:o/r#pr1@{SHA}"], capsule_revision=1) | changes
+    sent = client.post("/v1/governance/decisions", json=ask, headers=_bearer(CONTROL))
+    assert sent.status_code == 200, sent.text
+
+
+def _record(client, **changes) -> int:
+    headers = _bearer(CONTROL)
+    return client.post("/v1/anchors", json=_evidence(**changes), headers=headers).status_code
+
+
+def _press(client, action: str, seen: int = 0) -> None:
+    url = "/v1/governance/decisions/D2/owner-action"
+    body = _answer(action, f"t{seen}", seen)
+    assert client.post(url, json=body, headers=_bearer(OWNER)).status_code == 200
+
+
 def test_evidence_of_an_owner_decision_must_match_the_recorded_answer(client) -> None:
-    control = _bearer(CONTROL)
-    ask = _decision("D2", blocked_refs=[f"github:o/r#pr1@{SHA}"])
-    client.post("/v1/governance/decisions", json=ask, headers=control)
+    _capsule(client, 1)
+    _capsule(client, 1, "T2")
+    _asked(client)
+    no = {"passed": False, "capsule_revision": 1}
+    assert _record(client) == _record(client, result=no) == 409  # not answered
+    _press(client, "DEFER")
+    assert _record(client) == _record(client, result=no) == 409  # open, so not a NO either
+    _press(client, "YES", 1)
+    assert _record(client) == 200
+    for wrong in (
+        {"type": " owner_decision ", "result": no},
+        {"result": {"passed": True}},
+        {"result": {"passed": True, "capsule_revision": 2}},
+        {"result": {"passed": True, "capsule_revision": True}},
+        {"result": {"passed": 1, "capsule_revision": 1}},
+        {"workspace_revision": "b" * 40},
+        {"workspace_revision": None},
+        {"claim_ref": "forge-decision:D1"},
+        {"claim_ref": "D2"},
+        {"project_id": "P2"},
+        {"task_id": "T2"},
+    ):
+        assert _record(client, **wrong) == 409, wrong
 
-    def record(**changes) -> int:
-        return client.post("/v1/anchors", json=_evidence(**changes), headers=control).status_code
 
-    assert record() == 409  # not answered
-    for seen, action in enumerate(["DEFER", "YES"]):
-        assert record() == 409
-        body = _answer(action, f"t{seen}", seen)
-        url = "/v1/governance/decisions/D2/owner-action"
-        assert client.post(url, json=body, headers=_bearer(OWNER)).status_code == 200
-    assert record() == 200
-    assert record(type=" owner_decision ", result={"passed": False}) == 409
-    assert record(workspace_revision="b" * 40) == 409
-    assert record(claim_ref="forge-decision:D1") == 409
-    assert record(claim_ref="D2") == 409
-    assert record(project_id="P2") == 409
+def test_a_no_is_evidence_that_did_not_pass(client) -> None:
+    _capsule(client, 1)
+    _asked(client)
+    _press(client, "NO")
+    assert _record(client) == 409
+    assert _record(client, result={"passed": False, "capsule_revision": 1}) == 200
+
+
+def test_an_answer_is_no_evidence_after_the_task_changed(client) -> None:
+    _capsule(client, 1)
+    _asked(client)
+    _press(client, "YES")
+    _capsule(client, 2)
+    assert _record(client) == 409
+    assert _record(client, result={"passed": True, "capsule_revision": 2}) == 409
+
+
+@pytest.mark.parametrize("missing", ["task_id", "capsule_revision", "blocked_refs"])
+def test_an_answer_that_names_no_target_is_no_evidence(client, missing) -> None:
+    _capsule(client, 1)
+    empty = {"task_id": {"task_id": None, "capsule_revision": None}, "blocked_refs":
+             {"blocked_refs": ["github:o/r#pr1"]}}.get(missing, {missing: None})
+    _asked(client, **empty)
+    _press(client, "YES")
+    assert _record(client) == 409
+
+
+@pytest.mark.parametrize("change", [
+    {"capsule_revision": 1, "task_id": None}, {"capsule_revision": 0}, {"mobile_summary": " "},
+    {"mobile_summary": "x" * 601},
+])
+def test_a_creation_with_unusable_details_is_refused(client, change) -> None:
+    body = _decision("D3") | change
+    sent = client.post("/v1/governance/decisions", json=body, headers=_bearer(CONTROL))
+    assert sent.status_code == 422
+
+
+NOT_AN_ID = ["", ".", "..", "a/b", "a?b", "a#b", "a%41", "a b", "\u00e4", "D1\n", "x" * 129]
+
+
+@pytest.mark.parametrize("name", NOT_AN_ID)
+def test_a_decision_id_is_a_plain_name(client, name) -> None:
+    body = _decision(name)
+    sent = client.post("/v1/governance/decisions", json=body, headers=_bearer(CONTROL))
+    assert sent.status_code == 422
+
+
+class _Bot:
+    def __init__(self) -> None:
+        self.sent: list[dict] = []
+
+    def send_message(self, **message) -> int:
+        self.sent.append(message)
+        return len(self.sent)
+
+    def clear_keyboard(self, **_) -> None:
+        pass
+
+
+def _adapter(client, tmp_path):
+    """The real adapter against the real API; only Telegram is a stand-in."""
+    service = TelegramGovernanceService(
+        bot=_Bot(),
+        forge=ForgeGovernanceClient("http://testserver", OWNER, client=client),
+        state_store=TelegramStateStore(tmp_path / "state.json"),
+        codec=CallbackCodec(b"t" * 32, owner_chat_id=1, owner_user_id=1),
+        owner_chat_id=1,
+        owner_user_id=1,
+    )
+    app = TestClient(TelegramNotificationApp(service, transport_key="n" * 32).app)
+    return service, lambda **body: app.post(
+        "/v1/notify", json=body, headers=_bearer("n" * 32)
+    ).status_code
+
+
+def test_the_owner_reads_the_text_that_is_stored_with_the_question(client, tmp_path) -> None:
+    service, notify = _adapter(client, tmp_path)
+    assert notify(decision_id="D1", mobile_safe=True) == 409  # it has no text for the phone
+    _asked(client, mobile_summary="The stored text.")
+    assert notify(decision_id="D2", mobile_safe=True, mobile_safe_summary="Another text.") == 422
+    assert service.bot.sent == []
+    assert notify(decision_id="D2", mobile_safe=True) == 200
+    (message,) = service.bot.sent
+    assert "The stored text." in message["text"] and message["reply_markup"]
+
+
+@pytest.mark.parametrize("name", [*NOT_AN_ID, "D2?x", "D2#x", "./D2", "x/../D2",
+                                  "%44%32"])
+def test_only_the_exact_name_of_a_decision_is_accepted(client, tmp_path, name) -> None:
+    _asked(client, mobile_summary="The stored text.")
+    service, notify = _adapter(client, tmp_path)
+    assert notify(decision_id="D2", mobile_safe=False) == 200
+    assert notify(decision_id=name, mobile_safe=True) == 422
+    assert len(service.bot.sent) == 1
+    # The client does not rely on that check alone.
+    forge = service.forge
+    with pytest.raises(TelegramGovernanceError, match="invalid decision id"):
+        forge.get_decision(name)
+    with pytest.raises(TelegramGovernanceError, match="invalid decision id"):
+        forge.apply_action(name, DecisionAction.YES, actor="a", answer_id="1", answers_seen=0)
+    assert _read(client, "D2")["answers"] == []
+
+
+def test_the_adapter_refuses_a_record_with_another_name() -> None:
+    def other(_: httpx.Request) -> httpx.Response:
+        record = DecisionRecord(
+            decision_id="D9", project_id="P1", question="q", recommendation="r",
+            authority=AuthorityLevel.L2,
+        )
+        return httpx.Response(200, json=record.model_dump(mode="json"))
+
+    with httpx.Client(transport=httpx.MockTransport(other)) as http:
+        forge = ForgeGovernanceClient("http://forge", OWNER, client=http)
+        with pytest.raises(TelegramGovernanceError, match="another decision"):
+            forge.get_decision("D2")
+
+
+def test_the_owner_is_told_about_a_replaced_question(client, tmp_path) -> None:
+    _asked(client, mobile_summary="The stored text.")
+    service, notify = _adapter(client, tmp_path)
+    assert notify(decision_id="D2", mobile_safe=True) == 200
+    new = _decision("D3", supersedes="D2")
+    assert client.post(
+        "/v1/governance/decisions", json=new, headers=_bearer(CONTROL)
+    ).status_code == 200
+    service.report_replaced()
+    assert "was replaced" in service.bot.sent[-1]["text"]
 
 
 def test_a_worker_cannot_record_an_owner_decision(client) -> None:
@@ -488,6 +658,7 @@ def test_of_many_answers_at_once_exactly_one_counts(tmp_path, database) -> None:
             return DecisionRecord(
                 decision_id=decision_id,
                 project_id="P1",
+                task_id="T1",
                 question="q",
                 recommendation="r",
                 authority=AuthorityLevel.L2,
@@ -564,8 +735,8 @@ def test_equal_supersede_requests_at_once_all_succeed(tmp_path, database) -> Non
         repository = AssuranceRepository(make_session_factory(engine))
         for _ in range(8):
             old = DecisionRecord(
-                decision_id=f"old-{uuid4()}", project_id="P1", question="q", recommendation="r",
-                authority=AuthorityLevel.L2,
+                decision_id=f"old-{uuid4()}", project_id="P1", task_id="T1", question="q",
+                recommendation="r", authority=AuthorityLevel.L2,
             )
             assert await repository.create_decision(old)
             new = old.model_copy(

@@ -87,6 +87,7 @@ def _decision(
     *,
     authority: AuthorityLevel = AuthorityLevel.L2,
     defer_allowed: bool = True,
+    mobile_summary: str | None = "Safe summary.",
 ) -> DecisionRecord:
     return DecisionRecord(
         decision_id=decision_id,
@@ -94,6 +95,7 @@ def _decision(
         task_id="task-1",
         question="CONFIDENTIAL full question that must never be sent to Telegram",
         recommendation="CONFIDENTIAL internal recommendation",
+        mobile_summary=mobile_summary,
         authority=authority,
         classification=DecisionClassification(
             authority=authority,
@@ -151,7 +153,6 @@ def test_trusted_notify_api_requires_transport_auth_and_safe_summary(tmp_path: P
     payload = {
         "decision_id": decision.decision_id,
         "mobile_safe": True,
-        "mobile_safe_summary": "Approve bounded architecture change; executable evidence is current.",
     }
     assert client.post("/v1/notify", json=payload).status_code == 401
     response = client.post(
@@ -162,13 +163,13 @@ def test_trusted_notify_api_requires_transport_auth_and_safe_summary(tmp_path: P
     assert response.status_code == 200
     assert len(bot.messages) == 1
     text = str(bot.messages[0]["text"])
-    assert payload["mobile_safe_summary"] in text
+    assert "Safe summary." in text
     assert decision.question not in text
     assert decision.recommendation not in text
 
     invalid = client.post(
         "/v1/notify",
-        json={"decision_id": "other", "mobile_safe": True},
+        json={**payload, "mobile_safe_summary": "Another text."},
         headers={"Authorization": f"Bearer {NOTIFY_KEY}"},
     )
     assert invalid.status_code == 422
@@ -183,7 +184,6 @@ def test_mobile_safe_gate_has_four_buttons_but_l3_omits_defer(tmp_path: Path) ->
             MobileNotificationRequest(
                 decision_id=decision.decision_id,
                 mobile_safe=True,
-                mobile_safe_summary=f"Safe summary for {decision.decision_id}",
             )
         )
 
@@ -226,7 +226,6 @@ def test_owner_callback_applies_action_and_persists_offset(tmp_path: Path) -> No
         MobileNotificationRequest(
             decision_id=decision.decision_id,
             mobile_safe=True,
-            mobile_safe_summary="Safe owner summary.",
         )
     )
     bot.updates = [
@@ -266,7 +265,6 @@ def test_wrong_owner_chat_or_tampered_callback_never_reaches_forge(tmp_path: Pat
         MobileNotificationRequest(
             decision_id=decision.decision_id,
             mobile_safe=True,
-            mobile_safe_summary="Safe owner summary.",
         )
     )
     valid = codec.encode(decision.decision_id, DecisionAction.NO)
@@ -323,7 +321,6 @@ def test_defer_keeps_gate_open_and_daily_digest_resurfaces_only_safe_summary(
         MobileNotificationRequest(
             decision_id=decision.decision_id,
             mobile_safe=True,
-            mobile_safe_summary="Safe deferred summary.",
         )
     )
     bot.updates = [
@@ -349,7 +346,7 @@ def test_defer_keeps_gate_open_and_daily_digest_resurfaces_only_safe_summary(
     )
     digest = str(bot.messages[-1]["text"])
     assert "1 open gate" in digest
-    assert "Safe deferred summary." in digest
+    assert "Safe summary." in digest
     assert decision.question not in digest
     assert store.load().last_digest_date == "2026-08-16"
 
@@ -374,7 +371,7 @@ def _notified(tmp_path: Path):
     service, bot, forge, store, codec = _service(tmp_path, [decision])
     notification = service.register_notification(
         MobileNotificationRequest(
-            decision_id=decision.decision_id, mobile_safe=True, mobile_safe_summary="Safe."
+            decision_id=decision.decision_id, mobile_safe=True
         )
     )
     return service, bot, forge, store, codec, decision, notification
@@ -398,6 +395,80 @@ def test_a_press_for_a_replaced_decision_is_not_an_answer(tmp_path: Path) -> Non
     service.poll_once(timeout=0)
     assert forge.actions == []
     assert "Approved" not in str(bot.answers)
+
+
+def _replace(forge, decision) -> None:
+    forge.decisions[decision.decision_id] = decision.model_copy(
+        update={"status": DecisionStatus.SUPERSEDED, "superseded_by": "decision-456"}
+    )
+
+
+@pytest.mark.parametrize("mobile_safe", [True, False])
+def test_the_owner_is_told_once_that_a_question_was_replaced(tmp_path: Path, mobile_safe) -> None:
+    decision = _decision()
+    service, bot, forge, store, codec = _service(tmp_path, [decision])
+    sent = service.register_notification(
+        MobileNotificationRequest(decision_id=decision.decision_id, mobile_safe=mobile_safe)
+    )
+    service.report_replaced()
+    assert len(bot.messages) == 1  # still open
+    _replace(forge, decision)
+    service.report_replaced()
+    service.report_replaced()
+    assert len(bot.messages) == 2
+    text = str(bot.messages[1]["text"])
+    assert "was replaced" in text and codec.decision_key("decision-456")[:8] in text
+    assert ("Safe summary." in text) is mobile_safe
+    assert "CONFIDENTIAL" not in text and bot.messages[1]["reply_markup"] is None
+    assert bot.cleared == [(OWNER_CHAT, sent.message_id)]
+    assert store.load().notifications == {}
+
+
+def test_a_failed_notice_is_repeated_and_does_not_stop_the_answers(tmp_path: Path) -> None:
+    service, bot, forge, store, _, decision, _ = _notified(tmp_path)
+    _replace(forge, decision)
+    works = bot.send_message
+
+    def refuse(**_):
+        raise TelegramGovernanceError("Telegram sendMessage failed with HTTP 500")
+
+    bot.send_message = refuse
+    service.report_replaced()
+    assert list(store.load().notifications) == [decision.decision_id]
+    # The daily clean-up does not drop it either.
+    assert service._open_notifications_and_prune() == []
+    assert list(store.load().notifications) == [decision.decision_id]
+    bot.send_message = works
+    service.report_replaced()
+    assert "was replaced" in str(bot.messages[-1]["text"])
+
+
+def test_an_unusable_name_in_old_state_does_not_stop_the_service(tmp_path: Path) -> None:
+    _, _, _, store, _, decision, notification = _notified(tmp_path)
+    state = store.load()
+    state.notifications["a/b"] = notification.model_copy(update={"decision_id": "a/b"})
+    store.save(state)
+    service, *_ = _service(tmp_path, [decision])
+    assert list(service.state.notifications) == [decision.decision_id]
+
+
+def test_a_decision_without_a_phone_text_cannot_be_sent_with_buttons(tmp_path: Path) -> None:
+    decision = _decision(mobile_summary=None)
+    service, bot, _, _, _ = _service(tmp_path, [decision])
+    with pytest.raises(TelegramGovernanceError, match="no text"):
+        service.register_notification(
+            MobileNotificationRequest(decision_id=decision.decision_id, mobile_safe=True)
+        )
+    assert bot.messages == []
+
+
+def test_a_message_whose_text_is_not_the_stored_one_cannot_be_answered(tmp_path: Path) -> None:
+    service, bot, forge, _, codec, decision, notification = _notified(tmp_path)
+    service.state.notifications[decision.decision_id].mobile_safe_summary = "Something else."
+    bot.updates = [_press(codec, decision, notification.message_id, DecisionAction.YES)]
+    service.poll_once(timeout=0)
+    assert forge.actions == []
+    assert "out of date" in str(bot.answers)
 
 
 def test_telegram_refusing_a_late_reply_does_not_block_later_answers(tmp_path: Path) -> None:

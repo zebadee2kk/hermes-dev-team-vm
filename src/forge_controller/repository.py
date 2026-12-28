@@ -382,6 +382,8 @@ class AssuranceRepository:
         if row is None or row.project_id != decision.project_id:
             raise DecisionConflict("the superseded decision does not exist in this project")
         old = await self._load_decision(session, row.payload)
+        if not old.task_id or old.task_id != decision.task_id:
+            raise DecisionConflict("a decision can only be superseded by one of the same task")
         if old.status is not DecisionStatus.OPEN:
             raise DecisionConflict("only an open decision can be superseded")
         if decision.authority.value < old.authority.value:
@@ -396,7 +398,9 @@ class AssuranceRepository:
                 idempotency_key=self._transition_key(old),
             )
         )
-        closed = old.model_copy(update={"status": DecisionStatus.SUPERSEDED})
+        closed = old.model_copy(
+            update={"status": DecisionStatus.SUPERSEDED, "superseded_by": decision.decision_id}
+        )
         self._write_decision(row, closed)
 
     async def answer_decision(
