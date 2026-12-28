@@ -14,6 +14,8 @@ from datetime import datetime, timedelta
 
 from pydantic import AwareDatetime, BaseModel, ConfigDict, Field
 
+from .example_keys import is_example_value
+
 _PREFIX = "forge-task-v1"
 _MIN_KEY_BYTES = 32
 MAX_TTL_MINUTES = 480
@@ -35,7 +37,9 @@ class AssuranceScope(BaseModel):
 
 
 def usable_key(key: str | None) -> bool:
-    return key is not None and len(key.encode()) >= _MIN_KEY_BYTES
+    return (
+        key is not None and len(key.encode()) >= _MIN_KEY_BYTES and not is_example_value(key)
+    )
 
 
 def looks_like_token(value: str) -> bool:
@@ -98,5 +102,5 @@ def _read_scope(body: str) -> AssuranceScope:
 
 def _sign(key: str, body: str) -> str:
     if not usable_key(key):
-        raise ValueError(f"the assurance signing key must be at least {_MIN_KEY_BYTES} bytes")
+        raise ValueError(f"the assurance signing key must be at least {_MIN_KEY_BYTES} random bytes")
     return hmac.new(key.encode(), f"{_PREFIX}.{body}".encode(), hashlib.sha256).hexdigest()

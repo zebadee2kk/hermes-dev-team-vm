@@ -20,6 +20,7 @@ from .assurance_token import (
 )
 from .contracts import InferenceDeployment, RealityAnchor, TaskCapsule
 from .decision import classify_decision
+from .example_keys import refuse_example_keys
 from .governance_api import _authorize_control
 from .governance_api import router as governance_router
 from .model_gateway import (
@@ -71,6 +72,7 @@ def create_app(
 ) -> FastAPI:
     @asynccontextmanager
     async def lifespan(app: FastAPI) -> AsyncIterator[None]:
+        refuse_example_keys(os.environ)
         url = database_url or os.environ.get("DATABASE_URL")
         if not url:
             raise RuntimeError("DATABASE_URL is required")

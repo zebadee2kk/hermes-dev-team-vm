@@ -9,6 +9,7 @@ from typing import Protocol
 from fastapi import FastAPI, HTTPException, Request
 from pydantic import BaseModel
 
+from .example_keys import refuse_example_keys
 from .sandbox import SandboxLaunchRequest, SandboxPlan, SandboxPlanner, SandboxPolicyError
 from .sandbox_runtime import DockerGVisorRuntime, SandboxExecutionResult
 
@@ -46,6 +47,7 @@ def create_broker_app(
     if enabled is None:
         enabled = os.environ.get("FORGE_SANDBOX_EXECUTION_ENABLED", "false").lower() == "true"
     expected_key = broker_key if broker_key is not None else os.environ.get("FORGE_SANDBOX_BROKER_KEY")
+    refuse_example_keys({**os.environ, "FORGE_SANDBOX_BROKER_KEY": expected_key or ""})
 
     app = FastAPI(title="Forge Sandbox Broker", version="0.1.0")
 
