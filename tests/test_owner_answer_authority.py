@@ -1,7 +1,9 @@
 """Only the owner channel may record an owner answer, and each answer counts once (ADR-0014)."""
 
 import asyncio
+import inspect
 import os
+from pathlib import Path
 from uuid import uuid4
 
 import httpx
@@ -9,6 +11,7 @@ import pytest
 from fastapi.testclient import TestClient
 from sqlalchemy import update
 
+import forge_controller.repository as repository_module
 from forge_controller.api import create_app
 from forge_controller.assurance import DecisionRecord
 from forge_controller.governance import apply_owner_action
@@ -241,6 +244,196 @@ def test_only_an_open_question_of_the_same_project_can_be_superseded(client) -> 
     assert client.get("/v1/governance/decisions/D2", headers=control).status_code == 404
 
 
+def _rewrite(client, *remove: str, decision_id: str = "D1", **changes) -> None:
+    """Store the record as another version would: without the fields it does not know."""
+
+    async def change() -> None:
+        async with client.app.state.repository.sessions.begin() as session:
+            row = await session.get(DecisionRow, decision_id)
+            kept = {key: value for key, value in row.payload.items() if key not in remove}
+            await session.execute(
+                update(DecisionRow)
+                .where(DecisionRow.decision_id == decision_id)
+                .values(payload={**kept, **changes})
+            )
+
+    client.portal.call(change)
+
+
+NEW_FIELDS = ("answers", "opening_evidence_refs")
+
+
+def test_an_older_controller_in_between_loses_no_answer(client) -> None:
+    owner = _bearer(OWNER)
+    for seen, action in enumerate(["DEFER", "MORE_INFO"]):
+        body = _answer(action, f"telegram:{seen}", seen)
+        assert client.post(ACTION, json=body, headers=owner).status_code == 200
+    _rewrite(client, *NEW_FIELDS)
+    assert [item["action"] for item in _read(client)["answers"]] == ["DEFER", "MORE_INFO"]
+    # An answer from before is still a repeat, and the next one is accepted.
+    repeat = _answer("DEFER", "telegram:0", 2)
+    assert client.post(ACTION, json=repeat, headers=owner).status_code == 409
+    assert client.post(ACTION, json=_answer(seen=2, answer_id="n"), headers=owner).status_code == 200
+    assert [item["action"] for item in _read(client)["answers"]] == ["DEFER", "MORE_INFO", "YES"]
+
+
+def test_a_decision_from_an_older_controller_can_still_be_superseded(client) -> None:
+    answer = _answer("DEFER")
+    assert client.post(ACTION, json=answer, headers=_bearer(OWNER)).status_code == 200
+    _rewrite(client, *NEW_FIELDS)
+    new = _decision("D2", supersedes="D1")
+    created = client.post("/v1/governance/decisions", json=new, headers=_bearer(CONTROL))
+    assert created.status_code == 200
+    assert _read(client)["status"] == "SUPERSEDED"
+
+
+def test_fields_of_a_newer_version_survive_an_answer_and_a_replacement(client) -> None:
+    async def stored() -> object:
+        async with client.app.state.repository.sessions() as session:
+            row = await session.get(DecisionRow, "D1")
+            return row.payload.get("from_a_newer_version")
+
+    _rewrite(client, from_a_newer_version={"text": "keep"})
+    assert client.post(ACTION, json=_answer("DEFER"), headers=_bearer(OWNER)).status_code == 200
+    assert client.portal.call(stored) == {"text": "keep"}
+    new = _decision("D2", supersedes="D1")
+    client.post("/v1/governance/decisions", json=new, headers=_bearer(CONTROL))
+    assert client.portal.call(stored) == {"text": "keep"}
+
+
+@pytest.mark.parametrize("older", [False, True])
+def test_a_creation_can_be_repeated_after_new_evidence(client, older) -> None:
+    first = _decision("D2", evidence_refs=["E1"])
+    url, control = "/v1/governance/decisions", _bearer(CONTROL)
+    assert client.post(url, json=first, headers=control).status_code == 200
+    answer = _answer("MORE_INFO", evidence_refs=["E2"])
+    done = client.post(f"{url}/D2/owner-action", json=answer, headers=_bearer(OWNER))
+    assert done.status_code == 200
+    if older:
+        _rewrite(client, *NEW_FIELDS, decision_id="D2")
+    assert client.post(url, json=first, headers=control).status_code == 200
+    assert _read(client, "D2")["evidence_refs"] == ["E1", "E2"]
+    other = _decision("D2", evidence_refs=["E3"])
+    assert client.post(url, json=other, headers=control).status_code == 409
+
+
+def test_a_failed_creation_leaves_no_trace(client, monkeypatch) -> None:
+    """The record, its audit event and the end of the old question are one transaction."""
+    repository = client.app.state.repository
+    original = repository._event
+
+    def fail_on_opened(event_type, **values):
+        if event_type == "decision.opened":
+            raise RuntimeError("stopped here")
+        return original(event_type, **values)
+
+    monkeypatch.setattr(repository, "_event", fail_on_opened)
+    with pytest.raises(RuntimeError, match="stopped here"):
+        client.post(
+            "/v1/governance/decisions",
+            json=_decision("D2", supersedes="D1"),
+            headers=_bearer(CONTROL),
+        )
+    monkeypatch.undo()
+    for name, value in KEYS.items():
+        monkeypatch.setenv(name, value)
+    assert _read(client)["status"] == "OPEN"
+    assert client.get("/v1/governance/decisions/D2", headers=_bearer(CONTROL)).status_code == 404
+    assert _events(client, "decision.superseded") == []
+
+
+def test_a_question_cannot_be_replaced_by_one_that_needs_no_owner(client) -> None:
+    low = _decision("D2", supersedes="D1")
+    low["decision"] |= {"confidence": 1.0, "materiality": 0.0, "irreversibility": 0.0,
+                        "consequence": 0.0}
+    refused = client.post("/v1/governance/decisions", json=low, headers=_bearer(CONTROL))
+    assert refused.status_code == 409
+    assert _read(client)["status"] == "OPEN"
+
+
+@pytest.mark.parametrize("earlier", [None, "DEFER"])
+def test_a_replaced_question_never_looks_answered(client, earlier) -> None:
+    if earlier:
+        body = _answer(earlier)
+        assert client.post(ACTION, json=body, headers=_bearer(OWNER)).status_code == 200
+    new = _decision("D2", supersedes="D1")
+    client.post("/v1/governance/decisions", json=new, headers=_bearer(CONTROL))
+    old = _read(client)
+    assert old["status"] == "SUPERSEDED"
+    assert old["owner_action"] == earlier
+    assert len(old["answers"]) == (1 if earlier else 0)
+    assert old["resolved_at"] is None
+    assert len(_events(client, "decision.owner_action")) == (1 if earlier else 0)
+    assert _read(client, "D2")["answers"] == []
+
+
+def test_only_known_functions_change_a_stored_decision() -> None:
+    """A new way to write a decision must be added to the list in ADR-0014, with its tests."""
+    root = Path(repository_module.__file__).parent
+    users = {path.name for path in root.glob("*.py") if "DecisionRow" in path.read_text("utf-8")}
+    assert users == {"persistence.py", "repository.py"}
+    writes = ("_write_decision(", "DecisionRow(", "update(DecisionRow", "delete(DecisionRow")
+    callers = {
+        name
+        for name, function in inspect.getmembers(AssuranceRepository, inspect.isfunction)
+        if name != "_write_decision" and any(w in inspect.getsource(function) for w in writes)
+    }
+    assert callers == {"create_decision", "_supersede", "answer_decision"}
+
+
+SHA = "a" * 40
+
+
+def _evidence(**changes) -> dict[str, object]:
+    return {
+        "project_id": "P1",
+        "task_id": "T1",
+        "type": "OWNER_DECISION",
+        "claim_ref": "forge-decision:D2",
+        "workspace_revision": SHA,
+        "result": {"passed": True},
+        **changes,
+    }
+
+
+def test_evidence_of_an_owner_decision_must_match_the_recorded_answer(client) -> None:
+    control = _bearer(CONTROL)
+    ask = _decision("D2", blocked_refs=[f"github:o/r#pr1@{SHA}"])
+    client.post("/v1/governance/decisions", json=ask, headers=control)
+
+    def record(**changes) -> int:
+        return client.post("/v1/anchors", json=_evidence(**changes), headers=control).status_code
+
+    assert record() == 409  # not answered
+    for seen, action in enumerate(["DEFER", "YES"]):
+        assert record() == 409
+        body = _answer(action, f"t{seen}", seen)
+        url = "/v1/governance/decisions/D2/owner-action"
+        assert client.post(url, json=body, headers=_bearer(OWNER)).status_code == 200
+    assert record() == 200
+    assert record(type=" owner_decision ", result={"passed": False}) == 409
+    assert record(workspace_revision="b" * 40) == 409
+    assert record(claim_ref="forge-decision:D1") == 409
+    assert record(claim_ref="D2") == 409
+    assert record(project_id="P2") == 409
+
+
+def test_a_worker_cannot_record_an_owner_decision(client) -> None:
+    grant = client.post(
+        "/v1/assurance/tokens",
+        json={"project_id": "P1", "task_id": "T1", "subject_id": "w", "lease": 1},
+        headers=_bearer(CONTROL),
+    )
+    assert grant.status_code == 200, grant.text
+    for key in (grant.json()["token"], KEYS["FORGE_ASSURANCE_WRITE_KEY"], OWNER):
+        for kind in ("OWNER_DECISION", "owner_decision"):
+            sent = client.post("/v1/anchors", json=_evidence(type=kind), headers=_bearer(key))
+            assert sent.status_code == 401
+    normal = _evidence(type="TEST_EXECUTION")
+    token = _bearer(grant.json()["token"])
+    assert client.post("/v1/anchors", json=normal, headers=token).status_code == 200
+
+
 def test_records_from_before_this_change_stay_usable(client) -> None:
     async def make_old() -> None:
         async with client.app.state.repository.sessions.begin() as session:
@@ -324,6 +517,9 @@ def test_of_many_answers_at_once_exactly_one_counts(tmp_path, database) -> None:
                 *(repository.create_decision(record(decision_id)) for _ in range(4))
             )
             assert sorted(created) == [False, False, False, True]
+            events = [event["event_type"] for event in await repository.list_events()
+                      if event["payload"].get("decision_id") == decision_id]
+            assert events == ["decision.opened"]
             # DEFER leaves it open, so the status alone would let every answer through.
             results = await asyncio.gather(
                 *(answer(decision_id, n, DecisionAction.DEFER) for n in range(6)),
@@ -345,8 +541,40 @@ def test_of_many_answers_at_once_exactly_one_counts(tmp_path, database) -> None:
                 event["event_type"]
                 for event in await repository.list_events()
                 if event["payload"].get("decision_id") == decision_id
+                and event["event_type"] != "decision.opened"
             ]
             assert len(events) == len(stored.answers) + (replaced is not None) >= 1
+        await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("database", DATABASES)
+def test_equal_supersede_requests_at_once_all_succeed(tmp_path, database) -> None:
+    url = f"sqlite+aiosqlite:///{tmp_path / 'race.db'}"
+    if database == "postgresql":
+        url = os.environ.get("FORGE_TEST_POSTGRES_URL", "")
+        if not url:
+            pytest.skip("FORGE_TEST_POSTGRES_URL is not set")
+
+    async def scenario() -> None:
+        engine = make_engine(url)
+        async with engine.begin() as connection:
+            await connection.run_sync(Base.metadata.create_all)
+        repository = AssuranceRepository(make_session_factory(engine))
+        for _ in range(8):
+            old = DecisionRecord(
+                decision_id=f"old-{uuid4()}", project_id="P1", question="q", recommendation="r",
+                authority=AuthorityLevel.L2,
+            )
+            assert await repository.create_decision(old)
+            new = old.model_copy(
+                update={"decision_id": f"new-{uuid4()}", "supersedes": old.decision_id}
+            )
+            results = await asyncio.gather(
+                *(repository.create_decision(new) for _ in range(5)), return_exceptions=True
+            )
+            assert sorted(map(str, results)) == ["False"] * 4 + ["True"]
         await engine.dispose()
 
     asyncio.run(scenario())

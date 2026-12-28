@@ -80,6 +80,9 @@ class DecisionRecord(BaseModel):
     supersedes: str | None = None
     # Empty in records from before the owner credential, also when they have an owner_action.
     answers: list[OwnerAnswer] = Field(default_factory=list)
+    # The evidence at creation. Answers can add to evidence_refs, so a repeated creation request
+    # is compared with this. None in records that an older controller has written.
+    opening_evidence_refs: list[str] | None = None
 
 
 class CapabilityScoreRecord(BaseModel):

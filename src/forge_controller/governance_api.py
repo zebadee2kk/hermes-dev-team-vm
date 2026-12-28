@@ -217,6 +217,7 @@ async def decision_create(
         evidence_refs=list(dict.fromkeys(payload.evidence_refs)),
         blocked_refs=list(dict.fromkeys(payload.blocked_refs)),
         supersedes=payload.supersedes,
+        opening_evidence_refs=list(dict.fromkeys(payload.evidence_refs)),
     )
     repository = _repository(request)
     try:
@@ -232,17 +233,6 @@ async def decision_create(
         if not _same_decision_intent(existing, proposed):
             raise HTTPException(status_code=409, detail="decision id already exists with different content")
         record = existing
-    await repository.append_event(
-        "decision.opened",
-        project_id=record.project_id,
-        task_id=record.task_id,
-        payload={
-            "decision_id": record.decision_id,
-            "authority": record.authority.value,
-            "defer_allowed": classification.defer_allowed,
-        },
-        idempotency_key=f"decision.opened:{record.decision_id}",
-    )
     prompt = build_decision_prompt(
         record,
         classification,
@@ -368,8 +358,18 @@ def _same_decision_intent(first: DecisionRecord, second: DecisionRecord) -> bool
         "recommendation",
         "authority",
         "classification",
-        "evidence_refs",
         "blocked_refs",
         "supersedes",
     )
-    return all(getattr(first, field) == getattr(second, field) for field in fields)
+    return _opening_evidence(first, second) == second.evidence_refs and all(
+        getattr(first, field) == getattr(second, field) for field in fields
+    )
+
+
+def _opening_evidence(stored: DecisionRecord, proposed: DecisionRecord) -> list[str]:
+    if stored.opening_evidence_refs is not None:
+        return stored.opening_evidence_refs
+    if stored.owner_action is None:
+        return stored.evidence_refs
+    # An older record that was answered: answers only add at the end.
+    return stored.evidence_refs[: len(proposed.evidence_refs)]

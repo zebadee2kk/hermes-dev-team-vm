@@ -5,7 +5,7 @@ from zoneinfo import ZoneInfo
 import pytest
 from fastapi.testclient import TestClient
 
-from forge_controller.assurance import DecisionRecord
+from forge_controller.assurance import DecisionRecord, DecisionStatus
 from forge_controller.models import AuthorityLevel, DecisionAction, DecisionClassification
 from forge_controller.telegram_governance import (
     CallbackCodec,
@@ -387,6 +387,17 @@ def test_a_refused_answer_keeps_the_buttons_while_the_decision_is_open(tmp_path:
     service.poll_once(timeout=0)
     assert bot.answers == [("cb-5", "Already handled")]
     assert bot.cleared == []
+
+
+def test_a_press_for_a_replaced_decision_is_not_an_answer(tmp_path: Path) -> None:
+    service, bot, forge, _, codec, decision, notification = _notified(tmp_path)
+    forge.decisions[decision.decision_id] = decision.model_copy(
+        update={"status": DecisionStatus.SUPERSEDED}
+    )
+    bot.updates = [_press(codec, decision, notification.message_id, DecisionAction.YES)]
+    service.poll_once(timeout=0)
+    assert forge.actions == []
+    assert "Approved" not in str(bot.answers)
 
 
 def test_telegram_refusing_a_late_reply_does_not_block_later_answers(tmp_path: Path) -> None:

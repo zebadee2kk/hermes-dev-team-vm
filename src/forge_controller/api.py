@@ -10,6 +10,7 @@ from hmac import compare_digest
 from fastapi import FastAPI, HTTPException, Request, Response
 from pydantic import AwareDatetime, BaseModel, Field
 
+from .assurance import DecisionStatus
 from .assurance_token import (
     MAX_TTL_MINUTES,
     AssuranceScope,
@@ -32,6 +33,7 @@ from .model_gateway import (
 )
 from .models import (
     Availability,
+    DecisionAction,
     DecisionClassification,
     DecisionRequest,
     ModelCandidate,
@@ -258,6 +260,9 @@ def create_app(
                     status_code=403, detail="executor does not match the task credential"
                 )
             anchor = anchor.model_copy(update={"executor": scope.subject_id})
+        if anchor.type.strip().upper() == "OWNER_DECISION":
+            _authorize_control(request)
+            await _require_recorded_answer(repository(request), anchor)
         try:
             await repository(request).record_anchor(anchor, holder=scope)
         except StaleLease as exc:
@@ -337,6 +342,27 @@ def _authorize_token_issue(request: Request) -> None:
     if issue and compare_digest(_bearer(request).encode(), issue.encode()):
         return
     _authorize_control(request)
+
+
+async def _require_recorded_answer(repository: AssuranceRepository, anchor: RealityAnchor) -> None:
+    """Evidence of an owner decision must match an answer that Forge itself has recorded."""
+    prefix = "forge-decision:"
+    record = None
+    if anchor.claim_ref.startswith(prefix):
+        record = await repository.get_decision(anchor.claim_ref[len(prefix) :])
+    if record is None or record.project_id != anchor.project_id or not record.answers:
+        raise HTTPException(status_code=409, detail="no recorded owner answer for this evidence")
+    # The last answer too: an older controller could change owner_action without the owner key.
+    yes = (
+        record.status is DecisionStatus.RESOLVED
+        and record.owner_action is DecisionAction.YES
+        and record.answers[-1].action is DecisionAction.YES
+    )
+    if (anchor.result.get("passed") is True) != yes:
+        raise HTTPException(status_code=409, detail="the evidence differs from the owner's answer")
+    revision = anchor.workspace_revision
+    if revision and not any(ref.endswith(f"@{revision}") for ref in record.blocked_refs):
+        raise HTTPException(status_code=409, detail="the owner's answer is for another revision")
 
 
 def _authorize_assurance_write(
